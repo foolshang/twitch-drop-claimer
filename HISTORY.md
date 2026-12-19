@@ -3354,9 +3354,13 @@ oldest every time it changes). `item.id` equals the claimed list's `benefit.id` 
   `Claimed section names` (with or without the every-tier-at-100% rule), `inferred`. All layers only confirm.
 - The state dump of a bug report gains an `earnedDropRewards:` line (read time, totals, id check, the count for each campaign in progress).
 
-**Tests.** New `earned-rewards.test.js` (8 cases, the first fails on 0.6.28 and so does every later one that needs the new behaviour): null
+**Tests.** New `earned-rewards.test.js` (8 cases; the first fails on 0.6.28 - the file stops at a failure, so the others were not each run against it): null
 with no errors clears the snapshot; null with errors / integrity / no currentUser / no inventory keeps it and logs why; the summary counts
 only CLAIMED items per campaign id; names that do not match the Claimed section but the right earned count give the right count; one
 game with a general and a channel-restricted campaign are counted separately (a same-named old reward does not leak); no earned data falls
 back to names; ids that do not match are not used; card gone + earned confirms while the GQL says ACTIVE (and not without it). Adapted:
 the extractor's `benefits`, the bug-report tail. `BUILD_MARKER` -> `2026-12-19-r3`, `manifest.json` -> 0.6.29.
+
+Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
+`web-ext-artifacts/33d37586a96d443fa884-0.6.29.xpi`, built from `ad4320b` (`BUILD_MARKER` `2026-12-19-r3`); the version is in the local,
+git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel.
