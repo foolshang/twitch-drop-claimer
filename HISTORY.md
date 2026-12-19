@@ -3271,3 +3271,9 @@ linked or added to the list; a watched game is still retried; a success forgets 
 only for games on the list. All but the guard cases fail on the 0.6.26 sources. Existing tests were adapted to the new
 fields (`full`, `claimFlags`, `slugs`, the report's state dump) and to the rule that a game must be on the list to be
 warned about. `BUILD_MARKER` -> `2026-12-19-r1`, `manifest.json` -> 0.6.27.
+
+Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
+`web-ext-artifacts/33d37586a96d443fa884-0.6.27.xpi`, built from `140db60` (`BUILD_MARKER` `2026-12-19-r1`); the version is in
+the local, git-ignored `.amo-submitted-versions.json`. The first attempt was refused by AMO (403) until the new Firefox
+Add-on Distribution Agreement was accepted on the developer hub; nothing had been uploaded. Not submitted to the listed
+channel; the listed release will be 0.6.28 (manifest + `BUILD_MARKER` bump only).
