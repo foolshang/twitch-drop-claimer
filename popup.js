@@ -420,6 +420,7 @@ function waitControlEl(game, waitUntil) {
   return box;
 }
 
+let linkRemindersOpen = false; // the summary of link reminders is expanded (kept across re-renders)
 async function renderGameStatus() {
   const cfg = await browser.storage.local.get([
     "watchList", "autoWatchEnabled", "watchPhase", "watchTabs",
@@ -450,13 +451,16 @@ async function renderGameStatus() {
   const claimStreak = (cfg.claimHealth && cfg.claimHealth.streak) || 0;
   $claimWarning.hidden = !!integrityFlag || claimStreak < CLAIM_WARN_STREAK;
   if (!$claimWarning.hidden) $claimWarning.textContent = t("claim_fail_warning", { n: claimStreak });
-  // a claim refused because the game account is not connected: one line per game/reward
+  // A notice (not-linked warning / link reminder) is shown only for a game POSITIVELY matched to an entry on the
+  // watch list (its game slug, or a campaign an entry owns) and only while its campaign has not ended: a game that
+  // is not on the list, one that cannot be named and the campaign owner's name ("Twitch") are log-only (0.6.28)
+  const noticeShown = (e) => claimGameMatch(e, watchList, campaignProgress) === "on" && !claimNoticeEnded(e);
+  // a claim refused because the game account is not connected: you must link it to claim - one line per reward
   $notLinkedWarnings.replaceChildren();
-  // only for games on the watch list (0.6.27): a reward of a game you do not track is not your concern here
-  for (const e of (Array.isArray(cfg.claimNotLinked) ? cfg.claimNotLinked : []).filter((x) => claimGameOnList(x, watchList))) {
+  for (const e of (Array.isArray(cfg.claimNotLinked) ? cfg.claimNotLinked : []).filter(noticeShown)) {
     const box = document.createElement("div");
-    box.className = "claim-warning";
-    box.append(t("claim_not_linked_warning", { game: claimEntryLabel(e) || "Twitch" })); // "<game> - <reward>", never the key
+    box.className = "claim-warning must-act";
+    box.append(t("claim_not_linked_warning", { game: claimEntryLabel(e) || e.game || "?" })); // "<game> - <reward>", never the key
     const link = document.createElement("button");
     link.type = "button";
     link.className = "link";
@@ -465,18 +469,41 @@ async function renderGameStatus() {
     box.append(link);
     $notLinkedWarnings.append(box);
   }
-  // a claim Twitch accepted whose game account is not linked: claimed, but it will not arrive in-game
+  // Claims Twitch ACCEPTED whose game account is not linked (claimed, but it will not arrive in-game): nothing to
+  // do right now, so ONE summary line, expandable to the list, with "clear all"
   $linkReminders.replaceChildren();
-  for (const e of (Array.isArray(cfg.claimLinkReminders) ? cfg.claimLinkReminders : []).filter((x) => claimGameOnList(x, watchList))) {
+  const reminders = (Array.isArray(cfg.claimLinkReminders) ? cfg.claimLinkReminders : []).filter(noticeShown);
+  if (reminders.length > 0) {
     const box = document.createElement("div");
-    box.className = "claim-warning";
-    box.append(t("claim_link_reminder", { game: e.game || "Twitch", reward: e.reward || rewardNameOfKey(e.key) || "?" }));
-    const link = document.createElement("button");
-    link.type = "button";
-    link.className = "link";
-    link.textContent = t("claim_open_campaigns");
-    link.addEventListener("click", () => browser.tabs.create({ url: "https://www.twitch.tv/drops/campaigns" }));
-    box.append(link);
+    box.className = "claim-warning link-summary";
+    const details = document.createElement("details");
+    details.open = linkRemindersOpen;
+    details.addEventListener("toggle", () => { linkRemindersOpen = details.open; });
+    const summary = document.createElement("summary");
+    summary.textContent = t("claim_link_summary", { n: reminders.length });
+    details.append(summary);
+    const ul = document.createElement("ul");
+    ul.className = "link-list";
+    for (const e of reminders) {
+      const li = document.createElement("li");
+      li.textContent = claimEntryLabel(e) || e.game || "?";
+      ul.append(li);
+    }
+    details.append(ul);
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "link";
+    open.textContent = t("claim_open_campaigns");
+    open.addEventListener("click", () => browser.tabs.create({ url: "https://www.twitch.tv/drops/campaigns" }));
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "link";
+    clear.id = "clearLinkReminders";
+    clear.textContent = t("claim_link_clear_all");
+    // every stored reminder goes (also the hidden ones); a new accepted claim adds a new one
+    clear.addEventListener("click", () => { browser.storage.local.set({ claimLinkReminders: [] }); });
+    details.append(open, clear);
+    box.append(details);
     $linkReminders.append(box);
   }
   // Firefox has no way for an extension to keep the machine awake (no

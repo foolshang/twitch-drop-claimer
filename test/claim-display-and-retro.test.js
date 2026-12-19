@@ -100,27 +100,31 @@ async function renderPopup(storage) {
   w.eval([read("i18n.js"), read("shared.js"), read("popup.js")].join("\n"));
   await new Promise((r) => setTimeout(r, 60));
   const text = (id) => [...w.document.querySelectorAll(`#${id} .claim-warning`)].map((d) => d.textContent);
-  return { notLinked: text("notLinkedWarnings"), reminders: text("linkReminders") };
+  return {
+    notLinked: text("notLinkedWarnings"),
+    reminders: [...w.document.querySelectorAll("#linkReminders li")].map((d) => d.textContent),
+    summary: [...w.document.querySelectorAll("#linkReminders summary")].map((d) => ({ title: d.textContent })),
+  };
 }
 
 async function testPopupShowsGameAndRewardNeverTheKey() {
-  const { notLinked, reminders } = await renderPopup({
+  const { notLinked, reminders, summary } = await renderPopup({
     claimNotLinked: [
       { key: KEY, game: "Delta Force", reward: REWARD }, // as stored by 0.6.20
-      { key: `${UUID}:Boonie`, game: null, reward: "Boonie" }, // game unknown: the reward alone
+      { key: `${UUID}:Boonie`, game: null, reward: "Boonie" }, // game unknown: hidden since 0.6.28 (log only)
       { key: `${UUID}:Gloves`, game: "Rust" }, // as stored by 0.6.19: no reward field, only the key
-      { key: `${UUID}:#2`, game: null }, // nothing readable at all
+      { key: `${UUID}:#2`, game: null }, // nothing readable at all: hidden
     ],
     claimLinkReminders: [{ key: KEY, game: "Delta Force", reward: REWARD }, { key: `${UUID}:Boonie`, game: null, reward: null }],
   });
-  assert.strictEqual(notLinked.length, 4);
+  assert.strictEqual(notLinked.length, 2, "only the games that are on the list: " + JSON.stringify(notLinked));
   assert.ok(notLinked[0].includes("Delta Force - Ammo Selection Pack Lv.4"), "game - reward: " + notLinked[0]);
-  assert.ok(notLinked[1].includes("Boonie") && !/ - Boonie/.test(notLinked[1]), "the reward alone when the game is unknown: " + notLinked[1]);
-  assert.ok(notLinked[2].includes("Rust - Gloves"), "a warning stored without a reward still reads from its key: " + notLinked[2]);
+  assert.ok(notLinked[1].includes("Rust - Gloves"), "a warning stored without a reward still reads from its key: " + notLinked[1]);
   for (const t of [...notLinked, ...reminders]) assert.ok(!hasUuid(t), "no campaign id in the popup: " + t);
-  assert.ok(reminders[0].includes("Delta Force") && reminders[0].includes(REWARD), reminders[0]);
-  assert.ok(reminders[1].includes("Boonie") && !hasUuid(reminders[1]), reminders[1]);
-  console.log("  OK  popup: '<game> - <reward>', the reward alone without a game, never the campaign id");
+  assert.strictEqual(summary.length, 1, "the reminders are ONE summary line");
+  assert.ok(/^.{0,4}1 /.test(summary[0].title) || summary[0].title.includes("1"), "that counts the one on the list: " + summary[0].title);
+  assert.deepStrictEqual(reminders, ["Delta Force - " + REWARD], "listed as '<game> - <reward>'");
+  console.log("  OK  popup: '<game> - <reward>', never the campaign id; a game that cannot be named is not shown");
 }
 
 async function testBackgroundResolvesTheGameFromTheInventoryByCampaignId() {

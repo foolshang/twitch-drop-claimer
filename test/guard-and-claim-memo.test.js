@@ -125,7 +125,7 @@ async function testDiagnosticsInTheLogAndTheReport() {
   assert.ok(logs(w).some((l) => /2 campaign\(s\) in progress; rust: .*isClaimed=\[TTTT\?\]/.test(l) && !/Someone else/.test(l)), "only the campaigns a watch-list entry owns are listed");
 
   const life = vm.runInContext("lifecycleLogBuffer.slice()", w.bg.ctx);
-  assert.ok(life.some((l) => /BUILD_MARKER 2026-12-19-r1/.test(l)), "BUILD_MARKER is logged at load, in the lifecycle buffer: " + life.join("|"));
+  assert.ok(life.some((l) => /BUILD_MARKER 2026-12-19-r\d/.test(l)), "BUILD_MARKER is logged at load, in the lifecycle buffer: " + life.join("|"));
 
   await goneScans(w, [[GENERAL.name, 1]], 1);
   const dump = (await vm.runInContext("stateDumpLines()", w.bg.ctx)).join("\n");
@@ -237,23 +237,23 @@ async function renderPopup(storage) {
   w.eval([read("i18n.js"), read("shared.js"), read("popup.js")].join("\n"));
   await new Promise((r) => setTimeout(r, 60));
   const text = (id) => [...w.document.querySelectorAll(`#${id} .claim-warning`)].map((d) => d.textContent);
-  return { notLinked: text("notLinkedWarnings"), reminders: text("linkReminders") };
+  return { notLinked: text("notLinkedWarnings"), reminders: [...w.document.querySelectorAll("#linkReminders li")].map((d) => d.textContent) };
 }
 
 async function testThePopupWarnsOnlyForGamesOnTheList() {
   const notLinked = [
     { key: "c1:Gems", game: "Genshin Impact", slugs: ["genshin-impact"], reward: "Gems" },
     { key: "c2:Boots", game: "Rust", slugs: ["rust"], reward: "Boots" },
-    { key: "c3:Mystery", game: null, reward: "Mystery" }, // game unknown: still shown (fails open)
+    { key: "c3:Mystery", game: null, reward: "Mystery" }, // game unknown: not shown (0.6.28)
   ];
   const reminders = [{ key: "c1:Gems", game: "Genshin Impact", slugs: ["genshin-impact"], reward: "Gems" }, { key: "c2:Boots", game: "Rust", slugs: ["rust"], reward: "Boots" }];
   const shown = await renderPopup({ watchList: [{ slug: "rust", input: "Rust" }], claimNotLinked: notLinked, claimLinkReminders: reminders });
-  assert.strictEqual(shown.notLinked.length, 2, "Genshin (not on the list) is not warned about: " + JSON.stringify(shown.notLinked));
-  assert.ok(shown.notLinked.some((t) => /Rust - Boots/.test(t)) && shown.notLinked.some((t) => /Mystery/.test(t)) && !shown.notLinked.some((t) => /Genshin/.test(t)));
+  assert.strictEqual(shown.notLinked.length, 1, "Genshin (not on the list) and the unnamed game are not warned about: " + JSON.stringify(shown.notLinked));
+  assert.ok(shown.notLinked.some((t) => /Rust - Boots/.test(t)) && !shown.notLinked.some((t) => /Genshin|Mystery/.test(t)));
   assert.strictEqual(shown.reminders.length, 1, "nor reminded: " + JSON.stringify(shown.reminders));
   assert.ok(/Rust/.test(shown.reminders[0]));
   const all = await renderPopup({ watchList: [{ slug: "rust", input: "Rust" }, { slug: "genshin-impact", input: "Genshin Impact" }], claimNotLinked: notLinked, claimLinkReminders: reminders });
-  assert.strictEqual(all.notLinked.length, 3, "on the list: shown");
+  assert.strictEqual(all.notLinked.length, 2, "on the list: shown (the unnamed game still is not)");
   assert.strictEqual(all.reminders.length, 2);
   console.log("  OK  popup: not-linked warnings and reminders only for games on the watch list");
 }

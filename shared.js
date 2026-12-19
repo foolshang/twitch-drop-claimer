@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-12-19-r1";
+const BUILD_MARKER = "2026-12-19-r2";
 
 const ALIASES = {
   // Path of Exile
@@ -402,14 +402,35 @@ function watchedGameSlugs(watchList) {
   return out;
 }
 
-// Is the game of a claim-warning / claim-memo record ({ game, slugs }) one the watch list is about?
-// Fails open: a record whose game is unknown is treated as on the list (a warning is better shown than lost).
-function claimGameOnList(rec, watchList) {
-  const slugs = Array.isArray(rec && rec.slugs) && rec.slugs.length ? rec.slugs : (rec && rec.game ? [toSlug(rec.game)] : []);
-  if (slugs.length === 0) return true;
-  const watched = watchedGameSlugs(watchList);
-  return slugs.some((s) => watched.has(s));
+// The name of the campaign's OWNER / brand, not of a game ("Twitch", "Twitch Gaming"): never a game to match on.
+const OWNER_LIKE_GAME = /^twitch(\s+(gaming|drops|rivals|studios))?$/i;
+const isOwnerLikeGameName = (name) => OWNER_LIKE_GAME.test(String(name || "").trim());
+
+// Which entry of the watch list a claim notice (`claimNotLinked` / `claimLinkReminders` / `claimNotLinkedMemo`
+// record: { key, game, slugs, reward, endAt? }) is about:
+//   "on"      - positively matched: one of its game slugs is a game the list is about, or its campaign (the key's
+//               prefix) is one an entry owns (campaignProgress[...].campaignIds);
+//   "off"     - the game is known and is NOT on the list;
+//   "unknown" - the game cannot be determined (no slug, or only the campaign owner's name).
+// The popup shows a notice only for "on"; the not-linked memo (clicks) is only ever made for "off".
+function claimGameMatch(rec, watchList, progress) {
+  const list = watchList || [];
+  const cid = String((rec && rec.key) || "").split(":")[0];
+  if (cid && progress) {
+    for (const g of list) {
+      const p = progress[g.slug];
+      if (p && Array.isArray(p.campaignIds) && p.campaignIds.includes(cid)) return "on";
+    }
+  }
+  const named = rec && rec.game && !isOwnerLikeGameName(rec.game) ? [toSlug(rec.game)] : [];
+  const slugs = [...(Array.isArray(rec && rec.slugs) ? rec.slugs : []), ...named].filter((x) => x && !isOwnerLikeGameName(x.replace(/-/g, " ")));
+  if (slugs.length === 0) return "unknown";
+  const watched = watchedGameSlugs(list);
+  return slugs.some((x) => watched.has(x)) ? "on" : "off";
 }
+
+// has the campaign a claim notice is about ended (the record carries its endAt, ms)?
+const claimNoticeEnded = (rec, now = Date.now()) => !!rec && typeof rec.endAt === "number" && rec.endAt < now;
 
 // The reward's own name out of a claim key: "<campaign id>:<name>",
 // "<id>:<name>#<n>", "<id>:#<n>" (no name), "claim:<label>#<n>". null when there

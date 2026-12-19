@@ -3277,3 +3277,46 @@ Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) f
 the local, git-ignored `.amo-submitted-versions.json`. The first attempt was refused by AMO (403) until the new Firefox
 Add-on Distribution Agreement was accepted on the developer hub; nothing had been uploaded. Not submitted to the listed
 channel; the listed release will be 0.6.28 (manifest + `BUILD_MARKER` bump only).
+
+## 0.6.28 - the "Twitch - claimed ... not linked" stack: notices only for games positively on the watch list, one summary line, clear all
+
+**Real use of 0.6.27.** The popup showed a long stack of "Twitch - claimed <reward> but your game account isn't linked"
+(Gem, Elite Hero Badge x5, Battle Manual x5, ...) for games that are not on the watch list.
+
+**Why "Twitch".** It is not a name Twitch sent: it is the popup's own placeholder (`e.game || "Twitch"`) for a notice whose
+game is unknown. The record had no game because neither source gave one (the page's boxart id was not in `gameIdMap`
+and the campaign was not in the Inventory GQL's in-progress list). I could not see the stored records of that profile, so
+WHY the game was unknown for these campaigns is not proven; 0.6.28 now logs the reason for every notice it cannot name
+(`game unknown (campaign in the Inventory GQL: yes/no, its game "..."; the page said "...")`). If a campaign ever names its
+OWNER as the game ("Twitch", "Twitch Gaming"), that is now treated as unknown too (`isOwnerLikeGameName`).
+**Why 0.6.27's filter let them through.** It failed OPEN for an unknown game (my choice, flagged at the time: a warning is
+better shown than lost) - and exactly these records have no game; the 0.6.26 leftovers in `claimLinkReminders` (kept
+across sessions, up to 20) have no slugs at all. So they were all "unknown", all shown.
+
+**Fix.**
+- `claimGameMatch(record, watchList, campaignProgress)` (shared.js) -> `"on"` (a game slug of the record is a game the list
+  is about, or the record's campaign - the key's prefix - is one an entry owns, so a pinned channel matches by its campaign),
+  `"off"` (known game, not on the list) or `"unknown"`. The popup shows a not-linked warning / reminder only for `"on"` whose
+  campaign has not ended. Everything else is log-only. The click memo of 0.6.27 is made only for `"off"` (an unknown game is
+  clicked again next session, as before - it might be a watched game).
+- Once when the background page loads (and on every Inventory GQL) `purgeClaimNotices()` drops the stored records that do not
+  pass, logged (`dropped N claim notice(s) ...`). Both lists are capped at 50.
+- The accepted-but-not-linked reminders are ONE summary line ("N claimed reward(s) will not arrive in-game until the game account
+  is linked"), a `<details>` with the list and "Open the campaigns page" / "Clear all" (clears every stored reminder, the hidden
+  ones too; only a new accepted claim adds one). The "claim really refused, link it to claim" warnings stay one prominent box
+  each (`must-act`). New strings `claim_link_summary`, `claim_link_clear_all` in 9 languages; `claim_link_reminder` is gone.
+- startAt: inject.js now extracts the campaign's `startAt` (next to `endAt`) into `inventoryCampaigns.byId`. Used for: a notice
+  whose campaign has ended (`endAt` of the record, refreshed from the GQL when it knows the campaign) is removed.
+- Not done yet (waiting for data): counting Claimed items after a campaign's `startAt`, and the "claimed items of this game after
+  startAt = number of tiers" layer of evidence. The page's Claimed cards show no game and only a relative time ("4 hours ago",
+  locale-dependent); the Inventory GQL may carry a claimed list (`gameEventDrops`: name, lastAwardedAt, totalCount, game?) but no
+  capture on disk shows it, and `lastAwardedAt` + `totalCount` would merge repeated awards of one benefit. inject.js now sends
+  the response's SHAPE (field names / counts only) and the background logs `[inventory shape] {...}` when it changes, so the
+  next bug report answers it.
+
+**Tests.** New `notice-filter.test.js` (8 cases; the first seven fail on 0.6.27): unknown game / "Twitch" / unlisted = not shown,
+a game on the list = shown; a campaign an entry owns matches without a game name; one expandable summary + clear all, refused
+warning separate and prominent; clear all leaves nothing and only a new claim brings one back; startup drops what does not
+pass; the owner's name is not a game (logged with the reason, not memoised); an ended campaign's notice is removed on the next
+Inventory GQL, `startAt` stored; the shape is logged once. Existing tests adapted (the popup test of 0.6.20 formats, the extractor's
+`startAt`, the 0.6.27 popup test). `BUILD_MARKER` -> `2026-12-19-r2`, `manifest.json` -> 0.6.28.

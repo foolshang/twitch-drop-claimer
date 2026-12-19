@@ -256,6 +256,26 @@
   // from the ones restricted to named channels, whose inventory cards look the
   // same (see entryOwnsCard in shared.js). Always a full snapshot: a campaign
   // that is no longer in progress must disappear.
+  // The SHAPE of the real Inventory response (field names and counts only, never values): which fields the
+  // claimed list (gameEventDrops) and the campaigns carry - a diagnostic for the bug report
+  const keysOf = (o) => (o && typeof o === "object" ? Object.keys(o).sort() : null);
+  function inventoryShape(inv, list) {
+    try {
+      const claimed = Array.isArray(inv && inv.gameEventDrops) ? inv.gameEventDrops : null;
+      const first = claimed && claimed[0];
+      const camp = list[0];
+      const drop = camp && Array.isArray(camp.timeBasedDrops) ? camp.timeBasedDrops[0] : null;
+      return {
+        inventory: keysOf(inv),
+        claimedList: claimed ? { count: claimed.length, keys: keysOf(first), game: first && first.game ? keysOf(first.game) : null, lastAwardedAt: first ? typeof first.lastAwardedAt : null, totalCount: first ? typeof first.totalCount : null } : null,
+        campaign: keysOf(camp),
+        startAt: camp ? typeof camp.startAt : null,
+        drop: keysOf(drop),
+        benefit: drop && Array.isArray(drop.benefitEdges) && drop.benefitEdges[0] ? keysOf(drop.benefitEdges[0].benefit) : null,
+      };
+    } catch { return null; }
+  }
+
   const CAMPAIGN_EXTRACTORS = {
     Inventory(body) {
       const list = body?.data?.currentUser?.inventory?.dropCampaignsInProgress;
@@ -267,6 +287,7 @@
             ? c.allow.channels.map((ch) => String((ch && ch.name) || "").toLowerCase()).filter(Boolean)
             : [];
           const endAt = c.endAt ? Date.parse(c.endAt) : NaN;
+          const startAt = c.startAt ? Date.parse(c.startAt) : NaN;
           // timeBasedDrops[].self.isClaimed (real capture): every tier claimed = the campaign is done,
           // whatever the page shows (a fully claimed campaign is still sent as ACTIVE until it ends)
           const drops = Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : [];
@@ -276,6 +297,7 @@
             id: String(c.id),
             name: c.name || null,
             status: c.status || null,
+            startAt: Number.isNaN(startAt) ? null : startAt,
             endAt: Number.isNaN(endAt) ? null : endAt,
             gameId: c.game && c.game.id ? String(c.game.id) : null,
             gameName: (c.game && (c.game.name || c.game.displayName)) || null,
@@ -288,7 +310,7 @@
             claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
           };
         });
-      return { kind: "inventoryCampaigns", campaigns };
+      return { kind: "inventoryCampaigns", campaigns, shape: inventoryShape(body.data.currentUser.inventory, list) };
     },
   };
 

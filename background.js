@@ -833,6 +833,7 @@ const CLAIM_INFLIGHT_TTL_MS = 60_000;
 // in storage.local (`claimNotLinkedMemo`: key -> { game, slugs, reward, at }) across browser sessions, so a new
 // session does not click them again; cleared when the game's account is seen linked. At most this many.
 const CLAIM_MEMO_MAX = 100;
+const CLAIM_NOTICE_MAX = 50; // claimNotLinked / claimLinkReminders never grow past this
 const memoLogged = new Set(); // keys already logged as "not clicking" in this background page's life
 let claimBackoff = null; // Map: reward key -> { f, next, stop, inflightAt? }
 
@@ -936,9 +937,9 @@ async function handleClaimAsk(msg) {
   if (await getIntegrityFlag()) return { allowed: false, reason: "integrity" };
   const key = String(msg.key || "");
   // refused as "account not linked" in an earlier browser session, for a game that is still not on the list
-  const { claimNotLinkedMemo, watchList } = await browser.storage.local.get(["claimNotLinkedMemo", "watchList"]);
+  const { claimNotLinkedMemo, watchList, campaignProgress } = await browser.storage.local.get(["claimNotLinkedMemo", "watchList", "campaignProgress"]);
   const memo = claimNotLinkedMemo && claimNotLinkedMemo[key];
-  if (memo && !claimGameOnList(memo, watchList)) {
+  if (memo && claimGameMatch({ key, ...memo }, watchList, campaignProgress) === "off") {
     if (!memoLogged.has(key)) {
       memoLogged.add(key);
       log(`not clicking "${claimEntryLabel({ key, ...memo })}": Twitch refused it as "game account not linked" earlier, ${memo.game || "its game"} is not on your watch list - remembered until the account is seen linked`);
@@ -973,23 +974,28 @@ async function handleClaimRelease(msg) {
 // key itself: it carries the campaign id). The game comes from the Inventory GQL's
 // campaign (by the key's campaign id), else from what content.js read off the card.
 async function claimNames(key, game, reward) {
-  let gameName = null;
+  let campaign = null;
+  let gameSlugMap = {};
   try {
-    const { inventoryCampaigns } = await browser.storage.local.get("inventoryCampaigns");
-    const campaign = inventoryCampaigns && inventoryCampaigns.byId && inventoryCampaigns.byId[String(key).split(":")[0]];
-    gameName = (campaign && campaign.gameName) || null;
+    const cfg = await browser.storage.local.get(["inventoryCampaigns", "gameSlugMap"]);
+    campaign = (cfg.inventoryCampaigns && cfg.inventoryCampaigns.byId && cfg.inventoryCampaigns.byId[String(key).split(":")[0]]) || null;
+    gameSlugMap = cfg.gameSlugMap || {};
   } catch { /* the game name is only a nicety */ }
-  const gameFinal = gameName || (game ? String(game) : null);
+  // The campaign owner's name ("Twitch", "Twitch Gaming") is never the game (0.6.28: the popup used to say
+  // "Twitch - claimed ..." for a game nobody could name)
+  const candidates = [campaign && campaign.gameName, game ? String(game) : null];
+  const gameFinal = candidates.find((n) => n && !isOwnerLikeGameName(n)) || null;
   // every slug the game can be known by: what the watch list is compared with (a renamed game's slug is
   // not toSlug(name)) - empty when the game is unknown
-  let slugs = [];
-  try {
-    const { inventoryCampaigns, gameSlugMap } = await browser.storage.local.get(["inventoryCampaigns", "gameSlugMap"]);
-    const campaign = inventoryCampaigns && inventoryCampaigns.byId && inventoryCampaigns.byId[String(key).split(":")[0]];
-    slugs = [...cardGameSlugs(null, campaign || null, gameSlugMap || {})];
-  } catch { /* the slugs are only used to tell watched games from the rest */ }
+  let slugs = [...cardGameSlugs(null, campaign, gameSlugMap)];
   if (gameFinal && !slugs.includes(toSlug(gameFinal))) slugs.push(toSlug(gameFinal));
-  return { game: gameFinal, slugs: slugs.filter(Boolean), reward: reward ? String(reward) : rewardNameOfKey(key) };
+  slugs = slugs.filter((x) => x && !isOwnerLikeGameName(x.replace(/-/g, " ")));
+  const why = gameFinal ? null
+    : `game unknown (campaign in the Inventory GQL: ${campaign ? `yes, its game "${campaign.gameName || ""}"` : "no"}; the page said "${game || ""}")`;
+  return {
+    game: gameFinal, slugs, reward: reward ? String(reward) : rewardNameOfKey(key),
+    ...(campaign && typeof campaign.endAt === "number" ? { endAt: campaign.endAt } : {}), why,
+  };
 }
 const claimLabelOf = async (key, game, reward) => {
   const names = await claimNames(key, game, reward);
@@ -1011,20 +1017,21 @@ async function handleClaimNotLinked(msg) {
   if (!key) return;
   map.set(key, { f: 0, next: 0, stop: true, notLinked: true });
   saveClaimBackoff();
-  const names = await claimNames(key, msg.game, msg.reward);
-  const { claimNotLinked } = await browser.storage.local.get("claimNotLinked");
+  const { why, ...names } = await claimNames(key, msg.game, msg.reward);
+  const { claimNotLinked, watchList, campaignProgress, claimNotLinkedMemo } = await browser.storage.local.get(["claimNotLinked", "watchList", "campaignProgress", "claimNotLinkedMemo"]);
   const list = Array.isArray(claimNotLinked) ? claimNotLinked.filter((e) => e && e.key !== key) : [];
-  list.push({ key, game: names.game, slugs: names.slugs, reward: names.reward });
-  await browser.storage.local.set({ claimNotLinked: list });
-  // a game that is NOT on the watch list is remembered across browser sessions (see claimNotLinkedMemo)
-  const { watchList, claimNotLinkedMemo } = await browser.storage.local.get(["watchList", "claimNotLinkedMemo"]);
-  if (!claimGameOnList(names, watchList)) {
+  list.push({ key, ...names });
+  await browser.storage.local.set({ claimNotLinked: list.slice(-CLAIM_NOTICE_MAX) });
+  // a game that is positively known and NOT on the watch list is remembered across browser sessions (see claimNotLinkedMemo)
+  const match = claimGameMatch({ key, ...names }, watchList, campaignProgress);
+  if (match === "off") {
     const memo = { ...(claimNotLinkedMemo || {}), [key]: { game: names.game, slugs: names.slugs, reward: names.reward, at: Date.now() } };
     const keys = Object.keys(memo).sort((a, b) => memo[a].at - memo[b].at);
     for (const k of keys.slice(0, Math.max(0, keys.length - CLAIM_MEMO_MAX))) delete memo[k]; // never grows
     await browser.storage.local.set({ claimNotLinkedMemo: memo });
   }
-  log(`claim needs a linked game account - not retrying "${claimEntryLabel({ key, ...names })}" this session; connect it on the campaigns page`);
+  log(`claim needs a linked game account - not retrying "${claimEntryLabel({ key, ...names })}" this session; connect it on the campaigns page`,
+    match === "on" ? "" : `(${match === "off" ? "game not on your watch list" : why || "game unknown"} - not shown in the popup)`);
 }
 
 // A claim judged refused (and stopped / backing off) turned out to have gone
@@ -1051,12 +1058,14 @@ async function handleClaimRetroSuccess(msg) {
 async function handleClaimLinkReminder(msg) {
   const key = String(msg.key || "");
   if (!key) return;
-  const { claimLinkReminders } = await browser.storage.local.get("claimLinkReminders");
+  const { claimLinkReminders, watchList, campaignProgress } = await browser.storage.local.get(["claimLinkReminders", "watchList", "campaignProgress"]);
   const list = Array.isArray(claimLinkReminders) ? claimLinkReminders.filter((e) => e && e.key !== key) : [];
-  const names = await claimNames(key, msg.game, msg.reward);
-  list.push({ key, game: names.game, slugs: names.slugs, reward: names.reward });
-  await browser.storage.local.set({ claimLinkReminders: list.slice(-20) });
-  log(`claimed "${claimEntryLabel({ key, ...names }) || "a reward"}", but the game account is not linked - it will not arrive in-game until it is linked on the campaigns page`);
+  const { why, ...names } = await claimNames(key, msg.game, msg.reward);
+  list.push({ key, ...names });
+  await browser.storage.local.set({ claimLinkReminders: list.slice(-CLAIM_NOTICE_MAX) });
+  const match = claimGameMatch({ key, ...names }, watchList, campaignProgress);
+  log(`claimed "${claimEntryLabel({ key, ...names }) || "a reward"}", but the game account is not linked - it will not arrive in-game until it is linked on the campaigns page`,
+    match === "on" ? "" : `(${match === "off" ? "game not on your watch list" : why || "game unknown"} - not shown in the popup)`);
 }
 
 // ViewerDropsDashboard says which games have a connected account: those
@@ -1868,11 +1877,53 @@ async function logInventoryGql(byId) {
   log(`[inventory GQL] ${total} campaign(s) in progress;`, parts.length ? parts.join("; ") : "none owned by a watch-list entry");
 }
 
+// Claim notices (the not-linked reminders / warnings in storage.local) that must not stay: the campaign ended
+// (the record's endAt - refreshed from the Inventory GQL when it knows the campaign) or the game is not
+// positively one the watch list is about (records of 0.6.26/0.6.27 may hold a game nobody could name). Run when the
+// background page loads and whenever an Inventory GQL arrives. Returns how many were dropped.
+async function purgeClaimNotices() {
+  const cfg = await browser.storage.local.get(["claimNotLinked", "claimLinkReminders", "watchList", "campaignProgress", "inventoryCampaigns"]);
+  const byId = (cfg.inventoryCampaigns && cfg.inventoryCampaigns.byId) || {};
+  const now = Date.now();
+  let dropped = 0;
+  const keep = (list) => (Array.isArray(list) ? list : []).filter((e) => {
+    if (!e) return false;
+    const c = byId[String(e.key || "").split(":")[0]];
+    const rec = c && typeof c.endAt === "number" ? { ...e, endAt: c.endAt } : e;
+    const ok = !claimNoticeEnded(rec, now) && claimGameMatch(rec, cfg.watchList, cfg.campaignProgress) === "on";
+    if (!ok) dropped++;
+    return ok;
+  });
+  const set = {};
+  const nl = keep(cfg.claimNotLinked);
+  const lr = keep(cfg.claimLinkReminders);
+  if (Array.isArray(cfg.claimNotLinked) && nl.length !== cfg.claimNotLinked.length) set.claimNotLinked = nl;
+  if (Array.isArray(cfg.claimLinkReminders) && lr.length !== cfg.claimLinkReminders.length) set.claimLinkReminders = lr;
+  if (Object.keys(set).length) {
+    await browser.storage.local.set(set);
+    log(`dropped ${dropped} claim notice(s) that are for a game not on your watch list, a game that could not be named, or a campaign that has ended`);
+  }
+  return dropped;
+}
+
+// What the page's real Inventory response contains beyond what is used (0.6.28; asked for to decide whether the
+// claimed list can say which game / when): logged when it changes, never any names
+let lastInventoryShape = null;
+function logInventoryShape(shape) {
+  if (!shape) return;
+  const text = JSON.stringify(shape);
+  if (text === lastInventoryShape) return;
+  lastInventoryShape = text;
+  log("[inventory shape]", text);
+}
+
 async function handleInventoryCampaigns(signal) {
   const byId = {};
   for (const c of signal.campaigns || []) if (c && c.id) byId[c.id] = c;
   await browser.storage.local.set({ inventoryCampaigns: { at: Date.now(), byId } });
   await logInventoryGql(byId).catch(() => {});
+  logInventoryShape(signal.shape);
+  await purgeClaimNotices().catch(() => {});
   if (lastInventoryCards && Date.now() - lastInventoryCards.at < INVENTORY_REJUDGE_MAX_AGE_MS) {
     await mergeInventoryProgress(lastInventoryCards.cards, lastInventoryCards.claimed, { replay: true });
   }
@@ -3082,6 +3133,7 @@ if (browser.tabs.onRemoved) {
     await browser.storage.local.set({ enabledSince: Date.now() });
   }
   await resetStateForNewBrowserSession();
+  await purgeClaimNotices().catch(() => {});
   await applyEnabledState(enabled);
 })();
 

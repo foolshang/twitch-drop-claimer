@@ -184,11 +184,11 @@ async function testAnOldClaimedEntryDoesNotCountAsEvidence() {
 
 function testPopupAndPageSignalWiring() {
   const js = read("popup.js"), html = read("popup.html"), inject = read("inject.js");
-  assert.ok(/id="linkReminders"/.test(html) && /claimLinkReminders/.test(js) && /claim_link_reminder/.test(js) && /changes\.claimLinkReminders/.test(js), "popup shows the reminder and follows it live");
+  assert.ok(/id="linkReminders"/.test(html) && /claimLinkReminders/.test(js) && /claim_link_summary/.test(js) && /claim_link_clear_all/.test(js) && /changes\.claimLinkReminders/.test(js), "popup shows the reminder and follows it live");
   const { I18N, I18N_LANGS } = require("../i18n.js");
   for (const { code } of I18N_LANGS) {
-    const t = I18N[code].claim_link_reminder;
-    assert.ok(t && /\{game\}/.test(t) && /\{reward\}/.test(t), `${code}: claim_link_reminder with {game} and {reward}`);
+    const t = I18N[code].claim_link_summary;
+    assert.ok(t && /\{n\}/.test(t) && I18N[code].claim_link_clear_all, `${code}: claim_link_summary with {n} and claim_link_clear_all`);
   }
   assert.ok(/kind: "claimNotLinked", status, claimed: statusSaysClaimed\(status\)/.test(inject), "inject.js forwards the response status");
   console.log("  OK  popup reminder wired in 9 languages; the response status is forwarded with the signal");
