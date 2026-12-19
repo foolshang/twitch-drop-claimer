@@ -3320,3 +3320,7 @@ warning separate and prominent; clear all leaves nothing and only a new claim br
 pass; the owner's name is not a game (logged with the reason, not memoised); an ended campaign's notice is removed on the next
 Inventory GQL, `startAt` stored; the shape is logged once. Existing tests adapted (the popup test of 0.6.20 formats, the extractor's
 `startAt`, the 0.6.27 popup test). `BUILD_MARKER` -> `2026-12-19-r2`, `manifest.json` -> 0.6.28.
+
+Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
+`web-ext-artifacts/33d37586a96d443fa884-0.6.28.xpi`, built from `cca2bde` (`BUILD_MARKER` `2026-12-19-r2`); the version is in the local,
+git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel; the listed release will be 0.6.29.
