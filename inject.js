@@ -276,10 +276,72 @@
     } catch { return null; }
   }
 
+  // Why an Inventory response cannot be read as a snapshot (0.6.29): anything but a normal answer must NEVER
+  // be taken for "no campaign in progress" - every campaign would look as if it had vanished. null when it is
+  // normal: no errors[] at all and data.currentUser.inventory is an object.
+  function inventoryUnreadableWhy(body) {
+    if (Array.isArray(body && body.errors) && body.errors.length) return isIntegrityError(body) ? "integrity-error" : "errors";
+    const user = body && body.data && body.data.currentUser;
+    if (!user || typeof user !== "object") return "no-currentUser";
+    const inv = user.inventory;
+    if (!inv || typeof inv !== "object") return "no-inventory";
+    return null;
+  }
+
+  // What the user has earned, per campaign (earnedDropRewards, real capture 2026-12-19: edges[].node =
+  // { id, item{id,name}, campaign{id}, status, earnedAt }, newest first, no pageInfo): only a SUMMARY leaves
+  // the page - campaign id -> number of CLAIMED items + their names. null when the list is not there.
+  const EARNED_NAMES_MAX = 40;
+  function earnedSummary(inv) {
+    const conn = inv && inv.earnedDropRewards;
+    const edges = conn && Array.isArray(conn.edges) ? conn.edges : null;
+    if (!edges) return null;
+    const byCampaign = {};
+    let total = 0;
+    let newest = null;
+    let oldest = null;
+    let first = null;
+    let last = null;
+    for (const e of edges) {
+      const n = e && e.node;
+      if (!n || n.status !== "CLAIMED" || !n.campaign || !n.campaign.id) continue;
+      const id = String(n.campaign.id);
+      const rec = byCampaign[id] || (byCampaign[id] = { n: 0, names: [] });
+      rec.n++;
+      total++;
+      const name = n.item && n.item.name;
+      if (name && rec.names.length < EARNED_NAMES_MAX) rec.names.push(String(name));
+      const t = n.earnedAt ? Date.parse(n.earnedAt) : NaN;
+      if (!Number.isNaN(t)) {
+        if (newest == null || t > newest) newest = t;
+        if (oldest == null || t < oldest) oldest = t;
+        if (first == null) first = t;
+        last = t;
+      }
+    }
+    return {
+      ok: true,
+      total,
+      edges: edges.length,
+      campaigns: Object.keys(byCampaign).length,
+      newestAt: newest,
+      oldestAt: oldest,
+      newestFirst: first != null && last != null ? first >= last : null,
+      pageInfo: !!(conn && conn.pageInfo), // a paged list would have one: this one never did
+      byCampaign,
+    };
+  }
+
   const CAMPAIGN_EXTRACTORS = {
     Inventory(body) {
-      const list = body?.data?.currentUser?.inventory?.dropCampaignsInProgress;
-      if (!Array.isArray(list)) return null;
+      const why = inventoryUnreadableWhy(body);
+      if (why) return { kind: "inventoryUnreadable", why }; // the stored snapshot stays as it was
+      const inv = body.data.currentUser.inventory;
+      let list = inv.dropCampaignsInProgress;
+      // A normal answer with dropCampaignsInProgress null (real capture 2026-12-19: nothing in progress) is an EMPTY snapshot
+      let emptyWhy = null;
+      if (list == null) { list = []; emptyWhy = "null"; }
+      if (!Array.isArray(list)) return { kind: "inventoryUnreadable", why: "campaigns-not-a-list" };
       const campaigns = list
         .filter((c) => c && c.id)
         .map((c) => {
@@ -293,6 +355,9 @@
           const drops = Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : [];
           const tiersClaimed = drops.filter((d) => d && d.self && d.self.isClaimed === true).length;
           const allClaimed = drops.length > 0 && drops.every((d) => d && d.self && typeof d.self.isClaimed === "boolean") && tiersClaimed === drops.length;
+          // distinct rewards the tiers give (usually one per tier): what earnedDropRewards counts per campaign
+          const benefitIds = new Set();
+          for (const d of drops) for (const e of (d && Array.isArray(d.benefitEdges) ? d.benefitEdges : [])) if (e && e.benefit && e.benefit.id) benefitIds.add(String(e.benefit.id));
           return {
             id: String(c.id),
             name: c.name || null,
@@ -305,12 +370,13 @@
             tiers: drops.length,
             tiersClaimed,
             allClaimed,
+            benefits: benefitIds.size,
             // the raw self.isClaimed of every tier, in order (T true, F false, ? missing / not a boolean):
             // a diagnostic for the bug report - we have never seen a true value in a real capture
             claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
           };
         });
-      return { kind: "inventoryCampaigns", campaigns, shape: inventoryShape(body.data.currentUser.inventory, list) };
+      return { kind: "inventoryCampaigns", campaigns, emptyWhy, earned: earnedSummary(inv), shape: inventoryShape(inv, list) };
     },
   };
 

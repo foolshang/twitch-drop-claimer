@@ -77,7 +77,7 @@ const fillBuffer = (ctx, lines) => {
 const REPORT_HEAD = "=== window / session lifecycle (kept separately, never pushed out) ===\n(none yet)\n=== log ===\n";
 
 // and what it carries after the ring (0.6.27): the state dump (nothing read yet in these sandboxes)
-const REPORT_TAIL = "\n=== state dump ===\ninventoryCampaigns: (no Inventory GQL read yet)\nClaimed section: (no inventory scan since the background page loaded)";
+const REPORT_TAIL = "\n=== state dump ===\ninventoryCampaigns: (no Inventory GQL read yet)\nearnedDropRewards: (none read)\nClaimed section: (no inventory scan since the background page loaded)";
 
 const realisticLines = (n, extra = "") =>
   Array.from({ length: n }, (_, i) =>

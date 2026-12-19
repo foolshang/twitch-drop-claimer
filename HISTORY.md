@@ -3324,3 +3324,39 @@ Inventory GQL, `startAt` stored; the shape is logged once. Existing tests adapte
 Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
 `web-ext-artifacts/33d37586a96d443fa884-0.6.28.xpi`, built from `cca2bde` (`BUILD_MARKER` `2026-12-19-r2`); the version is in the local,
 git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel; the listed release will be 0.6.29.
+
+## 0.6.29 - Inventory `null` = empty snapshot; earnedDropRewards is the claimed count
+
+**What a real capture showed (2026-12-19, an account with nothing in progress; read-only, from a throw-away copy of a profile,
+nothing kept).** `dropCampaignsInProgress` is `null`, not `[]`, when no campaign is in progress, and 0.6.28's extractor
+(`if (!Array.isArray(list)) return null`) then sent nothing: the stored snapshot (the campaigns as they were, ACTIVE with a tier
+unclaimed) lived for ever, so the "still ACTIVE" guard held a finished campaign. Probable cause of the 22 hours of issue #41 (the
+`null` is confirmed; that it happened that way in #41 is not provable afterwards). `gameEventDrops` no longer exists: the claimed list
+is `gameEventDropsConnection` (paged: 20 per page, `hasNextPage: true`, `game: null`, `totalCount: 1`), but the response also has
+`earnedDropRewards`: `edges[].node = { id, item{id,name}, campaign{id}, status, earnedAt }`, 164 items of 62 campaigns, all `CLAIMED`,
+newest first, no `pageInfo` (164 is not a page size, but whether it is capped is NOT proven - the log line below shows count, newest and
+oldest every time it changes). `item.id` equals the claimed list's `benefit.id` (20/20). Not seen: any campaign in progress, so
+`timeBasedDrops[].benefitEdges[].benefit.id` vs these ids, `startAt`, and a true `isClaimed` are still unverified.
+
+**Fixes.**
+- Extractor (inject.js): a NORMAL response - no `errors[]` at all and `data.currentUser.inventory` an object - with
+  `dropCampaignsInProgress` null is an EMPTY snapshot (`emptyWhy: "null"`): the stored campaigns are cleared and the log says so.
+  Anything else (errors, integrity failure, no currentUser, no inventory, not a list) sends `inventoryUnreadable` with the reason: the old
+  snapshot is kept and the reason is logged. The `gameIds` extractor is unchanged (a null list teaches nothing).
+- `earnedDropRewards` is the main claimed count. inject.js sends only a summary (campaign id -> CLAIMED count + names, plus total, newest /
+  oldest time, order, whether `pageInfo` exists); background.js stores it as `earnedRewards`. For a card: claimed = the CLAIMED items of its
+  campaign id (capped at its tiers) - exact when the summary was read within 10 min, otherwise it can only raise the count. Not used
+  for a campaign whose tiers give a different number of rewards than it has tiers (`benefits` from the GQL). A campaign missing from the
+  summary counts as 0 only after an id of the page was seen in it (`MATCH`, logged once); with a card that shows claimed tiers and no id ever
+  matching, it logs `DO NOT MATCH` and the Claimed section's names stay the count. Missing summary: the names are the fallback (logged once).
+- Card gone: a new layer confirms done when every campaign of the entry's last reading has at least as many CLAIMED items as tiers
+  (`campaignTotals`), even while the GQL still says ACTIVE. Every "done" log now ends with its layer: `GQL isClaimed`, `earnedDropRewards`,
+  `Claimed section names` (with or without the every-tier-at-100% rule), `inferred`. All layers only confirm.
+- The state dump of a bug report gains an `earnedDropRewards:` line (read time, totals, id check, the count for each campaign in progress).
+
+**Tests.** New `earned-rewards.test.js` (8 cases, the first fails on 0.6.28 and so does every later one that needs the new behaviour): null
+with no errors clears the snapshot; null with errors / integrity / no currentUser / no inventory keeps it and logs why; the summary counts
+only CLAIMED items per campaign id; names that do not match the Claimed section but the right earned count give the right count; one
+game with a general and a channel-restricted campaign are counted separately (a same-named old reward does not leak); no earned data falls
+back to names; ids that do not match are not used; card gone + earned confirms while the GQL says ACTIVE (and not without it). Adapted:
+the extractor's `benefits`, the bug-report tail. `BUILD_MARKER` -> `2026-12-19-r3`, `manifest.json` -> 0.6.29.

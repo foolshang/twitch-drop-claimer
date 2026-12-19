@@ -197,6 +197,8 @@ const PROBABLY_DONE_TIMEOUT_MS = 30 * 60 * 1000;
 // catch up, then the Claimed section decides like for any vanished card. 0.6.26 waited for ever, silently
 // (a real report: a row stuck at 4/5 and a channel watched for 22 h).
 const GUARD_TIMEOUT_MS = 45 * 60 * 1000;
+// earnedDropRewards read this recently = as current as the card it is compared with (exact); older: it can only raise a count
+const EARNED_FRESH_MS = 10 * 60 * 1000;
 
 // In-memory ring buffer of every log() line this file emits (rejectChannel,
 // handleChannelUnusable's "unusable (offline|game:<slug>)" line, verify, ...).
@@ -258,7 +260,7 @@ const STATE_DUMP_HEADER = "=== state dump ===";
 const STATE_DUMP_MAX_CLAIMED = 200;
 async function stateDumpLines() {
   try {
-    const cfg = await browser.storage.local.get(["watchList", "campaignProgress", "inventoryCampaigns"]);
+    const cfg = await browser.storage.local.get(["watchList", "campaignProgress", "inventoryCampaigns", "earnedRewards"]);
     const iso = (t) => (typeof t === "number" ? new Date(t).toISOString() : t == null ? null : t);
     const lines = [STATE_DUMP_HEADER];
     const progress = cfg.campaignProgress || {};
@@ -267,7 +269,7 @@ async function stateDumpLines() {
       if (!p) { lines.push(`campaignProgress[${g.slug}]: (none)`); continue; }
       const out = {};
       for (const k of ["label", "claimed", "total", "allComplete", "expired", "probablyDone", "probablyDoneSince", "missingScans", "guardSince", "guardTimedOut",
-        "allTiersFull", "gqlConfirmed", "claimedDecided", "inferredDone", "timeRemainingMin", "accountNotConnected", "updatedAt", "campaignIds", "campaignNames", "tierNames", "unnamedTiers"]) {
+        "allTiersFull", "campaignTotals", "earnedConfirmed", "gqlConfirmed", "claimedDecided", "inferredDone", "timeRemainingMin", "accountNotConnected", "updatedAt", "campaignIds", "campaignNames", "tierNames", "unnamedTiers"]) {
         if (p[k] !== undefined) out[k] = /At$|Since$/.test(k) ? iso(p[k]) : p[k];
       }
       lines.push(`campaignProgress[${g.slug}]: ${JSON.stringify(out)}`);
@@ -281,6 +283,9 @@ async function stateDumpLines() {
         lines.push(`  ${JSON.stringify({ id: c.id, name: c.name, game: c.gameName, status: c.status, tiers: c.tiers, tiersClaimed: c.tiersClaimed, isClaimed: c.claimFlags == null ? null : c.claimFlags, channels: c.channels ? c.channels.length : null })}`);
       }
     }
+    const er = cfg.earnedRewards;
+    if (!er || !er.byCampaign) lines.push("earnedDropRewards: (none read)");
+    else lines.push(`earnedDropRewards: read at ${iso(er.at)}, ${er.total} claimed in ${er.campaigns} campaign(s), id check ${earnedIdCheck || "not yet"}; for the campaigns above: ${JSON.stringify(Object.fromEntries(Object.keys((inv && inv.byId) || {}).map((id) => [id, er.byCampaign[id] ? er.byCampaign[id].n : 0])))}`);
     if (!lastInventoryCards || !Array.isArray(lastInventoryCards.claimed)) lines.push("Claimed section: (no inventory scan since the background page loaded)");
     else {
       const names = lastInventoryCards.claimed;
@@ -1917,10 +1922,39 @@ function logInventoryShape(shape) {
   log("[inventory shape]", text);
 }
 
+// Do the campaign ids of earnedDropRewards match the ones the page uses (cards' dropID / dropCampaignsInProgress[].id)?
+// "match" once any id of the page was seen among the summary's; "mismatch" (earnedDropRewards is then NOT used)
+// when a card shows claimed tiers and the summary knows nothing of its campaign while no match was ever seen.
+let earnedIdCheck = null;
+let lastEarnedLog = null;
+const earnedUsable = (earned) => !!(earned && earned.ok === true && earned.byCampaign) && earnedIdCheck !== "mismatch";
+function noteEarnedMatch(ids, earned, where) {
+  if (!earned || !earned.byCampaign) return;
+  const hit = ids.filter((id) => earned.byCampaign[id]);
+  if (hit.length > 0 && earnedIdCheck !== "match") {
+    earnedIdCheck = "match";
+    log(`[earnedDropRewards] campaign ids MATCH ${where}: ${hit.length} of ${ids.length} campaign id(s) are in it (e.g. ${hit[0]} with ${earned.byCampaign[hit[0]].n} claimed) - used as the claimed count`);
+  }
+}
+
 async function handleInventoryCampaigns(signal) {
   const byId = {};
   for (const c of signal.campaigns || []) if (c && c.id) byId[c.id] = c;
-  await browser.storage.local.set({ inventoryCampaigns: { at: Date.now(), byId } });
+  const set = { inventoryCampaigns: { at: Date.now(), byId } };
+  const earned = signal.earned && signal.earned.ok ? { ...signal.earned, at: Date.now() } : null;
+  set.earnedRewards = earned;
+  if (signal.emptyWhy && Object.keys(byId).length === 0) {
+    log(`[inventory GQL] dropCampaignsInProgress is ${signal.emptyWhy} in a normal response (no errors, inventory present) - an EMPTY snapshot: the stored campaigns are cleared`);
+  }
+  await browser.storage.local.set(set);
+  if (earned) {
+    const text = `${earned.total} claimed in ${earned.campaigns} campaign(s) of ${earned.edges} item(s), newest ${earned.newestAt ? new Date(earned.newestAt).toISOString() : "?"}, oldest ${earned.oldestAt ? new Date(earned.oldestAt).toISOString() : "?"}, newest first: ${earned.newestFirst}, pageInfo: ${earned.pageInfo}`;
+    if (text !== lastEarnedLog) { lastEarnedLog = text; log("[earnedDropRewards]", text); }
+    noteEarnedMatch(Object.keys(byId), earned, "the campaigns in progress");
+  } else if (lastEarnedLog !== "missing") {
+    lastEarnedLog = "missing";
+    log("[earnedDropRewards] not in this Inventory response - the Claimed section's names are the fallback for the claimed count");
+  }
   await logInventoryGql(byId).catch(() => {});
   logInventoryShape(signal.shape);
   await purgeClaimNotices().catch(() => {});
@@ -1950,7 +1984,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
   return serialized(async () => {
     const cfg = await browser.storage.local.get([
       "campaignProgress", "watchTabs", "watchMeta", "dropSignals", "gameIdMap", "gameActiveIds", "watchList",
-      "inventoryCampaigns", "gameSlugMap",
+      "inventoryCampaigns", "gameSlugMap", "earnedRewards",
     ]);
     const progress = { ...(cfg.campaignProgress || {}) };
     const watchTabs = { ...(cfg.watchTabs || {}) };
@@ -1974,13 +2008,37 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
     const metaById = (cfg.inventoryCampaigns && cfg.inventoryCampaigns.byId) || {};
     const ctx = { metaById, gameSlugMap: cfg.gameSlugMap || {}, activeSlugs };
 
+    // earnedDropRewards (0.6.29): the claimed count of a card = the CLAIMED items of its campaign id, whatever the
+    // names say. Only when the summary exists and its ids are the page's ids (checked here against the cards).
+    const earned = cfg.earnedRewards && cfg.earnedRewards.ok ? cfg.earnedRewards : null;
+    if (earned) {
+      noteEarnedMatch(campaigns.map((c) => c && c.campaignId).filter(Boolean), earned, "the cards on the page");
+      if (earnedIdCheck !== "match") {
+        const orphan = campaigns.find((c) => c && c.campaignId && c.claimed > 0 && !earned.byCampaign[c.campaignId]);
+        if (orphan && earnedIdCheck !== "mismatch") {
+          earnedIdCheck = "mismatch";
+          log(`[earnedDropRewards] campaign ids DO NOT MATCH the page's: a card shows ${orphan.claimed} claimed tier(s) but its campaign id is not in earnedDropRewards (${earned.campaigns} campaign(s) there) and no id ever matched - NOT used, the Claimed section's names stay the claimed count`);
+        }
+      }
+    }
+    const earnedOn = earnedUsable(earned);
+    const earnedCtx = { verified: earnedIdCheck === "match", fresh: !!earned && Date.now() - earned.at <= EARNED_FRESH_MS };
+
     const matchedKeys = new Set();
     for (const game of watchList) {
       const key = game.slug;
       const owned = campaigns
         .filter((c) => entryOwnsCard(game, c, ctx))
-        .map((c) => {
-          const meta = c.campaignId ? metaById[c.campaignId] || null : null;
+        .map((c0) => {
+          const meta = c0.campaignId ? metaById[c0.campaignId] || null : null;
+          let c = c0;
+          if (earnedOn) {
+            const n = earnedClaimedForCard(c0, meta, earned, earnedCtx);
+            if (n != null && n !== c0.claimed) {
+              c = { ...c0, claimed: n };
+              logOnChange(`earned:${key}:${c0.campaignId}`, `${c0.claimed}>${n}`, key, `[claimed count] earnedDropRewards says ${n}/${c0.total} claimed for "${c0.campaignName || c0.campaignId}", the card/Claimed-section names said ${c0.claimed}/${c0.total} - using earnedDropRewards (${earnedCtx.fresh ? "fresh" : "older reading: only raises"})`);
+            }
+          }
           return {
             ...c,
             expiredFinal: cardIsExpired(c, meta, activeSlugs),
@@ -2042,8 +2100,28 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
           delete dropSignals[key];
         }
         anyJustFinished = true;
-        log(key, `card gone from In Progress and the Inventory GQL says every tier of its campaign(s) is claimed - confirmed fully claimed (${p.total}/${p.total})`);
+        log(key, `card gone from In Progress and the Inventory GQL says every tier of its campaign(s) is claimed - confirmed fully claimed (${p.total}/${p.total}) [layer: GQL isClaimed]`);
         continue;
+      }
+
+      // earnedDropRewards lists as many CLAIMED rewards of every campaign of this entry as it has tiers: done,
+      // whatever the Claimed section's names or the GQL's ACTIVE status say. Only confirms, never takes back.
+      if (earnedOn) {
+        const ec = earnedConfirmsEntry(p, earned);
+        const oddBenefits = Object.keys(p.campaignTotals || {}).some((id) => metaById[id] && metaById[id].benefits > 0 && metaById[id].benefits !== p.campaignTotals[id]);
+        if (ec.confirmed && !oddBenefits) {
+          const { probablyDone, probablyDoneSince, guardSince, guardTimedOut, ...rest } = p;
+          progress[key] = { ...rest, claimed: p.total, allComplete: true, earnedConfirmed: true, missingScans: 0, updatedAt: Date.now() };
+          guardLogged.delete(key);
+          if (watchTabs[key]) {
+            await closeWatchTab(watchTabs, key);
+            delete watchMeta[key];
+            delete dropSignals[key];
+          }
+          anyJustFinished = true;
+          log(key, `card gone from In Progress and earnedDropRewards lists ${JSON.stringify(ec.counts)} claimed (tiers ${JSON.stringify(p.campaignTotals)}) - confirmed fully claimed (${p.total}/${p.total}) [layer: earnedDropRewards]`);
+          continue;
+        }
       }
 
       const missingScans = (p.missingScans || 0) + (replay ? 0 : 1);
@@ -2072,7 +2150,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
             delete dropSignals[key];
           }
           anyJustFinished = true;
-          log(key, `card gone from In Progress, every tier was at 100% and the Claimed section lists all ${p.tierNames.length} reward(s) - confirmed fully claimed (${p.total}/${p.total}) although the Inventory GQL still lists the campaign as ACTIVE (${gqlText})`);
+          log(key, `card gone from In Progress, every tier was at 100% and the Claimed section lists all ${p.tierNames.length} reward(s) - confirmed fully claimed (${p.total}/${p.total}) although the Inventory GQL still lists the campaign as ACTIVE (${gqlText}) [layer: Claimed section names, every tier at 100%]`);
           continue;
         }
         const guardSince = p.guardSince || Date.now();
@@ -2114,8 +2192,8 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
           anyJustFinished = true;
         }
         log(key, check.confirmed
-          ? `card vanished from In Progress and the Claimed section lists all ${p.tierNames.length} reward(s) - confirmed fully claimed (${p.total}/${p.total})`
-          : `card vanished from In Progress ${Math.round((Date.now() - since) / 60_000)} min ago, the Claimed section still lacks ${JSON.stringify(check.missing)} and no card came back - INFERRED fully claimed (not confirmed)`);
+          ? `card vanished from In Progress and the Claimed section lists all ${p.tierNames.length} reward(s) - confirmed fully claimed (${p.total}/${p.total}) [layer: Claimed section names]`
+          : `card vanished from In Progress ${Math.round((Date.now() - since) / 60_000)} min ago, the Claimed section still lacks ${JSON.stringify(check.missing)} and no card came back - INFERRED fully claimed (not confirmed) [layer: inferred]`);
       } else {
         if (!p.probablyDone) {
           log(key, "card vanished from In Progress but the Claimed section does not list",
@@ -2773,6 +2851,10 @@ async function handleGqlDropSignal(msg, tab) {
   if (msg.signal.kind === "integrityFailed" || msg.signal.kind === "dropsOpOk") return claimQueued(() => handleIntegritySignal(msg.signal));
   if (msg.signal.kind === "claimNotLinked" || msg.signal.kind === "claimRequest") return;
   if (msg.signal.kind === "inventoryCampaigns") return handleInventoryCampaigns(msg.signal);
+  if (msg.signal.kind === "inventoryUnreadable") { // errors / integrity failure / no currentUser or inventory: NOT "nothing in progress"
+    logOnChange("inventory-unreadable", String(msg.signal.why), "[inventory GQL] response not usable (" + msg.signal.why + ") - the stored snapshot of campaigns is kept as it was");
+    return;
+  }
 
   // openCampaigns is a full snapshot of every drop campaign Twitch currently
   // lists (captured while the user has /drops/campaigns open)

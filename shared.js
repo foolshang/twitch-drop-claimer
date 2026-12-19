@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-12-19-r2";
+const BUILD_MARKER = "2026-12-19-r3";
 
 const ALIASES = {
   // Path of Exile
@@ -347,6 +347,8 @@ function aggregateEntryProgress(cards, expectedIds) {
     timeRemainingMin: known ? use.reduce((n, c) => n + (c.timeRemainingMin || 0), 0) : null,
     campaignNames: use.map((c) => c.campaignName || (c.campaignId ? c.campaignId : null)).filter(Boolean),
     campaignIds: cards.map((c) => c.campaignId).filter(Boolean),
+    // tiers per ACTIVE campaign of the entry (card total): what earnedDropRewards must reach for it to be done
+    campaignTotals: Object.fromEntries(use.filter((c) => c.campaignId && c.total > 0).map((c) => [c.campaignId, c.total])),
     // every tier's reward name (duplicates kept) - what the Claimed section must list once the cards are gone
     tierNames: use.flatMap((c) => (c.tiers || []).map((t) => t.name).filter(Boolean)),
     // every tier of every card was at 100% in this reading (a claim pending or done): what lets the
@@ -389,6 +391,47 @@ function claimedConfirmsEntry(progress, claimedMap) {
   const missing = [];
   for (const [name, count] of need) if ((claimedMap.get(name) || 0) < count) missing.push(name);
   return { confirmed: missing.length === 0, missing };
+}
+
+// ---- earnedDropRewards (0.6.29) ------------------------------------------------------------
+// The Inventory GQL's earnedDropRewards lists every reward the user has earned with its campaign id and a
+// status (real capture 2026-12-19: 164 items of 62 campaigns, all CLAIMED, newest first). inject.js sends a
+// summary: { ok, byCampaign: { <campaign id>: { n, names } }, ... }. Counting the CLAIMED items of a campaign
+// is the main claimed count (names matched against the Claimed section are the fallback when the summary is
+// missing or its ids do not match the cards').
+//
+// earnedCampaignCount(earned, id, ctx): the number of claimed items of one campaign, or null when it cannot be
+// said. ctx: { verified } - true once a campaign id of the page (card / in-progress list) was seen among the
+// summary's ids: only then does "this campaign is not in the list" mean "nothing claimed yet" (else unknown).
+function earnedCampaignCount(earned, id, ctx = {}) {
+  if (!earned || earned.ok !== true || !earned.byCampaign || !id) return null;
+  const rec = earned.byCampaign[id];
+  if (rec && typeof rec.n === "number") return rec.n;
+  return ctx.verified ? 0 : null;
+}
+
+// The claimed count of one card from earnedDropRewards, or null when it must not be used (no summary, unknown
+// id, or a campaign whose tiers give more or fewer rewards than it has tiers - the count would not be a count of
+// tiers). `fresh`: the summary was read at (about) the same time as the card - then it is exact; an older one
+// can only raise the count (claimed is forever).
+function earnedClaimedForCard(card, meta, earned, ctx = {}) {
+  if (!card || !card.campaignId || !(card.total > 0)) return null;
+  if (meta && meta.benefits > 0 && meta.benefits !== card.total) return null;
+  const n = earnedCampaignCount(earned, card.campaignId, ctx);
+  if (n == null) return null;
+  const capped = Math.min(card.total, n);
+  return ctx.fresh ? capped : Math.max(card.claimed || 0, capped);
+}
+
+// Is a campaign whose card left "In Progress" done according to earnedDropRewards: every campaign the entry's
+// last reading had (progress.campaignTotals) has at least as many claimed items as it has tiers. Can only CONFIRM.
+function earnedConfirmsEntry(progress, earned, ctx = {}) {
+  const totals = progress && progress.campaignTotals;
+  const ids = totals ? Object.keys(totals) : [];
+  if (ids.length === 0) return { confirmed: false, counts: {} };
+  const counts = {};
+  for (const id of ids) counts[id] = earnedCampaignCount(earned, id, { verified: false }); // absent = unknown here, never "0 so not done"
+  return { confirmed: ids.every((id) => counts[id] != null && counts[id] >= totals[id]), counts };
 }
 
 // The game slugs the entries of the watch list are about (a pinned channel: the game it was last seen playing)
