@@ -283,6 +283,9 @@
             tiers: drops.length,
             tiersClaimed,
             allClaimed,
+            // the raw self.isClaimed of every tier, in order (T true, F false, ? missing / not a boolean):
+            // a diagnostic for the bug report - we have never seen a true value in a real capture
+            claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
           };
         });
       return { kind: "inventoryCampaigns", campaigns };

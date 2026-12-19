@@ -70,10 +70,14 @@ const fillBuffer = (ctx, lines) => {
   const buf = vm.runInContext("debugLogBuffer", ctx);
   buf.length = 0;
   buf.push(...lines);
+  vm.runInContext("lifecycleLogBuffer", ctx).length = 0; // the BUILD_MARKER line logged at load
 };
 
 // what a report carries ahead of the ordinary ring: the lifecycle section (empty here) and the ring's header
 const REPORT_HEAD = "=== window / session lifecycle (kept separately, never pushed out) ===\n(none yet)\n=== log ===\n";
+
+// and what it carries after the ring (0.6.27): the state dump (nothing read yet in these sandboxes)
+const REPORT_TAIL = "\n=== state dump ===\ninventoryCampaigns: (no Inventory GQL read yet)\nClaimed section: (no inventory scan since the background page loaded)";
 
 const realisticLines = (n, extra = "") =>
   Array.from({ length: n }, (_, i) =>
@@ -87,7 +91,7 @@ async function testSmallLogIsOneRequestUnchanged() {
 
   assert.strictEqual(res.ok, true);
   assert.strictEqual(posts.length, 1);
-  assert.strictEqual(posts[0].body.log, REPORT_HEAD + "line one\nline two", "single part carries no part header");
+  assert.strictEqual(posts[0].body.log, REPORT_HEAD + "line one\nline two" + REPORT_TAIL, "single part carries no part header");
   assert.strictEqual(res.parts, 1);
   assert.strictEqual(res.url, "https://gh/issues/101");
   console.log("  OK  a small log is still exactly one plain request");
@@ -118,7 +122,7 @@ async function testFullBufferSplitsIntoBoundedPartsLosslessly() {
   });
   const ids = new Set(posts.map((p) => p.body.log.split(" ")[3]));
   assert.strictEqual(ids.size, 1, "all parts share one report id");
-  assert.strictEqual(stripped.join("\n"), REPORT_HEAD + lines.join("\n"), "no line lost, duplicated, or reordered");
+  assert.strictEqual(stripped.join("\n"), REPORT_HEAD + lines.join("\n") + REPORT_TAIL, "no line lost, duplicated, or reordered");
 
   console.log(`  OK  1000 lines (${raw} B) -> ${posts.length} parts, max body ${Math.max(...posts.map((p) => p.bytes))} B, lossless`);
 }
@@ -171,7 +175,7 @@ async function testSingleGiantLineIsSlicedNotDropped() {
   const res = await vm.runInContext("reportBugToGitHub", ctx)();
   assert.strictEqual(res.ok, true);
   for (const p of posts) assert.ok(p.bytes <= WIRE_LIMIT, `giant-line body ${p.bytes} B over ${WIRE_LIMIT}`);
-  const joined = posts.map((p) => p.body.log.replace(/^=== bug report .* ===\n/, "")).join("\n").replace(REPORT_HEAD, "");
+  const joined = posts.map((p) => p.body.log.replace(/^=== bug report .* ===\n/, "")).join("\n").replace(REPORT_HEAD, "").replace(REPORT_TAIL.slice(1), "");
   assert.ok(joined.includes("before") && joined.includes("after"));
   assert.strictEqual(joined.replace(/[\n]|before|after/g, ""), giant, "giant line content fully preserved (surrogates intact)");
   console.log(`  OK  one ${giant.length}-char line is sliced across ${posts.length} parts without corruption`);

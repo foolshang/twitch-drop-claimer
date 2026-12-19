@@ -1117,17 +1117,17 @@
       for (const bar of bars) {
         const percent = extractTierPercent(bar);
         const tierName = extractTierName(bar) || null;
-        if (percent == null) { tiers.push({ name: tierName, claimed: false }); continue; } // can't confirm -> doesn't count toward claimed or remaining time
+        if (percent == null) { tiers.push({ name: tierName, claimed: false, full: false }); continue; } // can't confirm -> doesn't count toward claimed or remaining time
         if (percent >= 100) {
           const left = tierName ? unclaimedLeft.get(tierName) || 0 : 0;
           if (left > 0) {
             unclaimedLeft.set(tierName, left - 1);
             claimed++;
           }
-          tiers.push({ name: tierName, claimed: left > 0 });
+          tiers.push({ name: tierName, claimed: left > 0, full: true });
           continue; // 100% but not in Claimed yet (e.g. "Claim Now" pending): not claimed, no time left either
         }
-        tiers.push({ name: tierName, claimed: false });
+        tiers.push({ name: tierName, claimed: false, full: false });
         const durationMin = extractTierDurationMin(tierRootOfBar(bar));
         if (durationMin != null) {
           timeRemainingMin += Math.round((durationMin * (100 - percent)) / 100);

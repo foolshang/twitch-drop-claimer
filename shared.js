@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-10-03-r6";
+const BUILD_MARKER = "2026-12-19-r1";
 
 const ALIASES = {
   // Path of Exile
@@ -349,6 +349,9 @@ function aggregateEntryProgress(cards, expectedIds) {
     campaignIds: cards.map((c) => c.campaignId).filter(Boolean),
     // every tier's reward name (duplicates kept) - what the Claimed section must list once the cards are gone
     tierNames: use.flatMap((c) => (c.tiers || []).map((t) => t.name).filter(Boolean)),
+    // every tier of every card was at 100% in this reading (a claim pending or done): what lets the
+    // Claimed section decide while the Inventory GQL still lists the campaign as unfinished
+    allTiersFull: use.length > 0 && use.every((c) => (c.tiers || []).length > 0 && c.tiers.every((t) => t.full === true)),
     unnamedTiers: use.reduce((n, c) => n + (c.tiers || []).filter((t) => !t.name).length, 0),
     campaignGameSlugs: uniq(earn.flatMap((c) => c.gameSlugs || [])),
     campaignGameNames: uniq(earn.flatMap((c) => c.gameNames || [])),
@@ -386,6 +389,26 @@ function claimedConfirmsEntry(progress, claimedMap) {
   const missing = [];
   for (const [name, count] of need) if ((claimedMap.get(name) || 0) < count) missing.push(name);
   return { confirmed: missing.length === 0, missing };
+}
+
+// The game slugs the entries of the watch list are about (a pinned channel: the game it was last seen playing)
+function watchedGameSlugs(watchList) {
+  const out = new Set();
+  for (const g of watchList || []) {
+    const s = entryGameSlug(g);
+    if (s) out.add(s);
+    if (g && g.gameSlug) out.add(g.gameSlug);
+  }
+  return out;
+}
+
+// Is the game of a claim-warning / claim-memo record ({ game, slugs }) one the watch list is about?
+// Fails open: a record whose game is unknown is treated as on the list (a warning is better shown than lost).
+function claimGameOnList(rec, watchList) {
+  const slugs = Array.isArray(rec && rec.slugs) && rec.slugs.length ? rec.slugs : (rec && rec.game ? [toSlug(rec.game)] : []);
+  if (slugs.length === 0) return true;
+  const watched = watchedGameSlugs(watchList);
+  return slugs.some((s) => watched.has(s));
 }
 
 // The reward's own name out of a claim key: "<campaign id>:<name>",

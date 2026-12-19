@@ -82,7 +82,8 @@ async function world(tiers) {
 async function renderPopup(storage) {
   const dom = new JSDOM(read("popup.html").replace(/<script[^>]*src="[^"]*"[^>]*><\/script>/g, ""), { runScripts: "outside-only", url: "moz-extension://test/popup.html" });
   const w = dom.window;
-  const data = { enabled: true, autoWatchEnabled: true, ...storage };
+  // the warnings are shown for games on the watch list (0.6.27): these two are
+  const data = { enabled: true, autoWatchEnabled: true, watchList: [{ slug: "delta-force", input: "Delta Force" }, { slug: "rust", input: "Rust" }], ...storage };
   const pick = (keys) => {
     if (keys == null) return { ...data };
     if (typeof keys === "string") return { [keys]: data[keys] };
@@ -131,9 +132,9 @@ async function testBackgroundResolvesTheGameFromTheInventoryByCampaignId() {
   }, 1);
   // the tab could not read the game off the card (no game id): the Inventory still knows it by campaign id
   await bg.send({ type: "claimNotLinked", key: KEY, game: null, reward: REWARD }, 1);
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimNotLinked)), [{ key: KEY, game: "Delta Force", reward: REWARD }]);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimNotLinked)), [{ key: KEY, game: "Delta Force", slugs: ["delta-force"], reward: REWARD }]);
   await bg.send({ type: "claimLinkReminder", key: `${UUID}:Boonie`, game: null, reward: null }, 1);
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimLinkReminders)), [{ key: `${UUID}:Boonie`, game: "Delta Force", reward: "Boonie" }], "a reward name is read from the key if the tab sent none");
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimLinkReminders)), [{ key: `${UUID}:Boonie`, game: "Delta Force", slugs: ["delta-force"], reward: "Boonie" }], "a reward name is read from the key if the tab sent none");
   // and the log says it by name too, in every line that mentions the claim
   for (let i = 0; i < 4; i++) { await bg.send({ type: "claimAsk", key: `${UUID}:Gloves` }, 1); await bg.send({ type: "claimResult", key: `${UUID}:Gloves`, ok: false }, 1); clock.advanceTo(clock.now + 20 * 60 * SEC); }
   await bg.send({ type: "claimResult", key: `${UUID}:Gloves`, ok: true }, 1);
@@ -192,7 +193,7 @@ async function testALateClaimedEntryTurnsARefusalIntoASuccess() {
   await run([tab], 30 * SEC); // the Claimed list updates; a later scan finds it
   assert.strictEqual(bg.entry(KEY), undefined, "stop/backoff cleared");
   assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimNotLinked)), [], "the refusal warning is withdrawn");
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimLinkReminders)), [{ key: KEY, game: "Delta Force", reward: REWARD }], "the link reminder takes its place");
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(bg.local.claimLinkReminders)), [{ key: KEY, game: "Delta Force", slugs: ["delta-force"], reward: REWARD }], "the link reminder takes its place");
   assert.ok(tab.localSets.some((o) => o.lastClaimAt && o.lastClaimText === REWARD), "last claim recorded, by name");
   assert.strictEqual((bg.local.claimHealth || {}).streak || 0, 0);
   assert.ok(!(bg.local.claimHealth.stopped || []).includes(KEY));

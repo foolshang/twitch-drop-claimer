@@ -192,6 +192,11 @@ const REQUIRED_MISSING_SCANS = 2;
 // shows them or, with no card back and the Inventory GQL still not listing the
 // campaign, this long has passed (then it is accepted as done, logged as inferred)
 const PROBABLY_DONE_TIMEOUT_MS = 30 * 60 * 1000;
+// A card that vanished while the Inventory GQL still lists its campaign as ACTIVE with an unclaimed tier
+// (or says nothing about claims): the "still ACTIVE" guard waits this long (3 reload cycles) for the GQL to
+// catch up, then the Claimed section decides like for any vanished card. 0.6.26 waited for ever, silently
+// (a real report: a row stuck at 4/5 and a channel watched for 22 h).
+const GUARD_TIMEOUT_MS = 45 * 60 * 1000;
 
 // In-memory ring buffer of every log() line this file emits (rejectChannel,
 // handleChannelUnusable's "unusable (offline|game:<slug>)" line, verify, ...).
@@ -231,6 +236,9 @@ const logLifecycle = (...args) => {
   console.log("[DropClaimer]", ...args);
 };
 
+// which build is running: in the lifecycle buffer (never pushed out), so every bug report starts with it
+logLifecycle("BUILD_MARKER", BUILD_MARKER, "| manifest version", browser.runtime.getManifest().version);
+
 // What a report / the exported file contains: the lifecycle lines first, then the ordinary ring
 const LIFECYCLE_LOG_HEADER = "=== window / session lifecycle (kept separately, never pushed out) ===";
 const ORDINARY_LOG_HEADER = "=== log ===";
@@ -242,6 +250,48 @@ function allLogLines() {
     ...(debugLogBuffer.length ? debugLogBuffer : ["(no log lines yet)"]),
   ];
 }
+
+// What a bug report adds to the log (0.6.27): the state the log lines cannot show - the progress record of every
+// watch-list entry, a summary of the Inventory GQL's campaigns and the latest Claimed section with the time it was
+// read. A stuck row could not be diagnosed without it.
+const STATE_DUMP_HEADER = "=== state dump ===";
+const STATE_DUMP_MAX_CLAIMED = 200;
+async function stateDumpLines() {
+  try {
+    const cfg = await browser.storage.local.get(["watchList", "campaignProgress", "inventoryCampaigns"]);
+    const iso = (t) => (typeof t === "number" ? new Date(t).toISOString() : t == null ? null : t);
+    const lines = [STATE_DUMP_HEADER];
+    const progress = cfg.campaignProgress || {};
+    for (const g of cfg.watchList || []) {
+      const p = progress[g.slug];
+      if (!p) { lines.push(`campaignProgress[${g.slug}]: (none)`); continue; }
+      const out = {};
+      for (const k of ["label", "claimed", "total", "allComplete", "expired", "probablyDone", "probablyDoneSince", "missingScans", "guardSince", "guardTimedOut",
+        "allTiersFull", "gqlConfirmed", "claimedDecided", "inferredDone", "timeRemainingMin", "accountNotConnected", "updatedAt", "campaignIds", "campaignNames", "tierNames", "unnamedTiers"]) {
+        if (p[k] !== undefined) out[k] = /At$|Since$/.test(k) ? iso(p[k]) : p[k];
+      }
+      lines.push(`campaignProgress[${g.slug}]: ${JSON.stringify(out)}`);
+    }
+    const inv = cfg.inventoryCampaigns;
+    if (!inv || !inv.byId) lines.push("inventoryCampaigns: (no Inventory GQL read yet)");
+    else {
+      const list = Object.values(inv.byId);
+      lines.push(`inventoryCampaigns: snapshot at ${iso(inv.at)}, ${list.length} campaign(s)`);
+      for (const c of list) {
+        lines.push(`  ${JSON.stringify({ id: c.id, name: c.name, game: c.gameName, status: c.status, tiers: c.tiers, tiersClaimed: c.tiersClaimed, isClaimed: c.claimFlags == null ? null : c.claimFlags, channels: c.channels ? c.channels.length : null })}`);
+      }
+    }
+    if (!lastInventoryCards || !Array.isArray(lastInventoryCards.claimed)) lines.push("Claimed section: (no inventory scan since the background page loaded)");
+    else {
+      const names = lastInventoryCards.claimed;
+      lines.push(`Claimed section: read at ${iso(lastInventoryCards.at)}, ${names.length} name(s)${names.length > STATE_DUMP_MAX_CLAIMED ? ` (first ${STATE_DUMP_MAX_CLAIMED} shown)` : ""}: ${JSON.stringify(names.slice(0, STATE_DUMP_MAX_CLAIMED))}`);
+    }
+    return lines;
+  } catch (e) {
+    return [STATE_DUMP_HEADER, `(could not be read: ${String(e)})`];
+  }
+}
+const allLogLinesWithState = async () => [...allLogLines(), ...(await stateDumpLines())];
 
 // A line that repeats every tick (the [verify] progress checks, the pinned-channel
 // live/flash decisions) is logged only when its state CHANGES, plus one short
@@ -276,7 +326,7 @@ function logOnChange(key, state, ...args) {
 // the file actually landed instead of guessing wrong.
 const DEBUG_LOG_FILENAME = "twitch-drop-claimer-debug.log";
 async function exportDebugLogToFile() {
-  const text = allLogLines().join("\n") + "\n";
+  const text = (await allLogLinesWithState()).join("\n") + "\n";
   const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
   try {
     const id = await browser.downloads.download({
@@ -372,7 +422,7 @@ async function postBugReportPart(text, meta) {
 }
 
 async function reportBugToGitHub() {
-  const lines = allLogLines();
+  const lines = await allLogLinesWithState();
   const cfg = await browser.storage.local.get("uiLang");
   const meta = { version: browser.runtime.getManifest().version, lang: cfg.uiLang || "?" };
   const chunks = splitLogForReport(lines);
@@ -779,6 +829,11 @@ async function openInventoryIfMissing() {
 // has no await between reading and writing the map, so two tabs asking in the
 // same instant cannot both be told yes.
 const CLAIM_INFLIGHT_TTL_MS = 60_000;
+// Rewards of games that are not on the watch list and that Twitch refused as "account not linked" are remembered
+// in storage.local (`claimNotLinkedMemo`: key -> { game, slugs, reward, at }) across browser sessions, so a new
+// session does not click them again; cleared when the game's account is seen linked. At most this many.
+const CLAIM_MEMO_MAX = 100;
+const memoLogged = new Set(); // keys already logged as "not clicking" in this background page's life
 let claimBackoff = null; // Map: reward key -> { f, next, stop, inflightAt? }
 
 async function getClaimBackoff() {
@@ -879,8 +934,19 @@ async function handleIntegritySignal(signal) {
 
 async function handleClaimAsk(msg) {
   if (await getIntegrityFlag()) return { allowed: false, reason: "integrity" };
-  const map = await getClaimBackoff();
   const key = String(msg.key || "");
+  // refused as "account not linked" in an earlier browser session, for a game that is still not on the list
+  const { claimNotLinkedMemo, watchList } = await browser.storage.local.get(["claimNotLinkedMemo", "watchList"]);
+  const memo = claimNotLinkedMemo && claimNotLinkedMemo[key];
+  if (memo && !claimGameOnList(memo, watchList)) {
+    if (!memoLogged.has(key)) {
+      memoLogged.add(key);
+      log(`not clicking "${claimEntryLabel({ key, ...memo })}": Twitch refused it as "game account not linked" earlier, ${memo.game || "its game"} is not on your watch list - remembered until the account is seen linked`);
+    }
+    return { allowed: false, reason: "not-linked-remembered" };
+  }
+  // (no await from here to map.set below: two tabs asking in the same instant cannot both be told yes)
+  const map = await getClaimBackoff();
   const now = Date.now();
   const st = map.get(key);
   if (!claimBackoffAllows(st, now)) return { allowed: false, reason: st.stop ? "stopped" : "backoff" };
@@ -913,7 +979,17 @@ async function claimNames(key, game, reward) {
     const campaign = inventoryCampaigns && inventoryCampaigns.byId && inventoryCampaigns.byId[String(key).split(":")[0]];
     gameName = (campaign && campaign.gameName) || null;
   } catch { /* the game name is only a nicety */ }
-  return { game: gameName || (game ? String(game) : null), reward: reward ? String(reward) : rewardNameOfKey(key) };
+  const gameFinal = gameName || (game ? String(game) : null);
+  // every slug the game can be known by: what the watch list is compared with (a renamed game's slug is
+  // not toSlug(name)) - empty when the game is unknown
+  let slugs = [];
+  try {
+    const { inventoryCampaigns, gameSlugMap } = await browser.storage.local.get(["inventoryCampaigns", "gameSlugMap"]);
+    const campaign = inventoryCampaigns && inventoryCampaigns.byId && inventoryCampaigns.byId[String(key).split(":")[0]];
+    slugs = [...cardGameSlugs(null, campaign || null, gameSlugMap || {})];
+  } catch { /* the slugs are only used to tell watched games from the rest */ }
+  if (gameFinal && !slugs.includes(toSlug(gameFinal))) slugs.push(toSlug(gameFinal));
+  return { game: gameFinal, slugs: slugs.filter(Boolean), reward: reward ? String(reward) : rewardNameOfKey(key) };
 }
 const claimLabelOf = async (key, game, reward) => {
   const names = await claimNames(key, game, reward);
@@ -938,8 +1014,16 @@ async function handleClaimNotLinked(msg) {
   const names = await claimNames(key, msg.game, msg.reward);
   const { claimNotLinked } = await browser.storage.local.get("claimNotLinked");
   const list = Array.isArray(claimNotLinked) ? claimNotLinked.filter((e) => e && e.key !== key) : [];
-  list.push({ key, game: names.game, reward: names.reward });
+  list.push({ key, game: names.game, slugs: names.slugs, reward: names.reward });
   await browser.storage.local.set({ claimNotLinked: list });
+  // a game that is NOT on the watch list is remembered across browser sessions (see claimNotLinkedMemo)
+  const { watchList, claimNotLinkedMemo } = await browser.storage.local.get(["watchList", "claimNotLinkedMemo"]);
+  if (!claimGameOnList(names, watchList)) {
+    const memo = { ...(claimNotLinkedMemo || {}), [key]: { game: names.game, slugs: names.slugs, reward: names.reward, at: Date.now() } };
+    const keys = Object.keys(memo).sort((a, b) => memo[a].at - memo[b].at);
+    for (const k of keys.slice(0, Math.max(0, keys.length - CLAIM_MEMO_MAX))) delete memo[k]; // never grows
+    await browser.storage.local.set({ claimNotLinkedMemo: memo });
+  }
   log(`claim needs a linked game account - not retrying "${claimEntryLabel({ key, ...names })}" this session; connect it on the campaigns page`);
 }
 
@@ -970,7 +1054,7 @@ async function handleClaimLinkReminder(msg) {
   const { claimLinkReminders } = await browser.storage.local.get("claimLinkReminders");
   const list = Array.isArray(claimLinkReminders) ? claimLinkReminders.filter((e) => e && e.key !== key) : [];
   const names = await claimNames(key, msg.game, msg.reward);
-  list.push({ key, game: names.game, reward: names.reward });
+  list.push({ key, game: names.game, slugs: names.slugs, reward: names.reward });
   await browser.storage.local.set({ claimLinkReminders: list.slice(-20) });
   log(`claimed "${claimEntryLabel({ key, ...names }) || "a reward"}", but the game account is not linked - it will not arrive in-game until it is linked on the campaigns page`);
 }
@@ -982,6 +1066,18 @@ async function clearNotLinkedForConnectedGames(games) {
   const { claimLinkReminders } = await browser.storage.local.get("claimLinkReminders");
   if (Array.isArray(claimLinkReminders) && claimLinkReminders.some((e) => e && e.game && connected.has(e.game))) {
     await browser.storage.local.set({ claimLinkReminders: claimLinkReminders.filter((e) => !(e && e.game && connected.has(e.game))) });
+  }
+  const { claimNotLinkedMemo } = await browser.storage.local.get("claimNotLinkedMemo");
+  if (claimNotLinkedMemo) {
+    const left = { ...claimNotLinkedMemo };
+    for (const [k, m] of Object.entries(claimNotLinkedMemo)) {
+      if (m && m.game && connected.has(m.game)) {
+        delete left[k];
+        memoLogged.delete(k);
+        log(`game account of ${m.game} is connected now - "${claimEntryLabel({ key: k, ...m }) || m.game}" is no longer remembered as not linked`);
+      }
+    }
+    if (Object.keys(left).length !== Object.keys(claimNotLinkedMemo).length) await browser.storage.local.set({ claimNotLinkedMemo: left });
   }
   const { claimNotLinked } = await browser.storage.local.get("claimNotLinked");
   if (!Array.isArray(claimNotLinked) || claimNotLinked.length === 0) return;
@@ -1014,6 +1110,13 @@ async function handleClaimResult(msg) {
     streak = 0;
     stopped.delete(key);
     map.delete(key);
+    memoLogged.delete(key);
+    const { claimNotLinkedMemo } = await browser.storage.local.get("claimNotLinkedMemo");
+    if (claimNotLinkedMemo && claimNotLinkedMemo[key]) { // it went through after all: no longer "stuck on not linked"
+      const left = { ...claimNotLinkedMemo };
+      delete left[key];
+      await browser.storage.local.set({ claimNotLinkedMemo: left });
+    }
     log(`claim went through: "${await claimLabelOf(key)}"`);
   } else {
     streak = (h.streak || 0) + 1;
@@ -1038,23 +1141,29 @@ async function handleClaimResult(msg) {
 // it): skipping it for being "active" meant it was never reloaded again, the inventory data
 // (rewards, "done" counts) went stale and rows stayed at 0/1 until the user refreshed the
 // page by hand (real report, 0.6.23). So: skip only an active tab that is NOT in our window.
-async function reloadInventoryTabs(logEach) {
+// `reason` ("scheduled" / "after a claim") goes in every line: each reload and each skip is logged
+// (0.6.27 - a stuck row could not be told apart from "the inventory never reloaded")
+async function reloadInventoryTabs(reason) {
   const tabs = await browser.tabs.query({ url: "*://www.twitch.tv/drops/inventory*" });
   const reloaded = [];
   for (const tab of tabs) {
-    if (tab.active && !(await windowIsOurs(tab.windowId))) continue; // the user is on it
+    if (tab.active && !(await windowIsOurs(tab.windowId))) {
+      log(`inventory tab ${tab.id} NOT reloaded (${reason}): it is the active tab of your own window`);
+      continue; // the user is on it
+    }
     browser.tabs.reload(tab.id);
     reloaded.push(tab.id);
-    if (logEach) log("reloaded inventory tab", tab.id, tab.active ? "(the active tab of the watch window)" : "");
+    log(`reloaded inventory tab ${tab.id}${tab.active ? " (the active tab of the watch window)" : ""} - ${reason}`);
   }
+  if (tabs.length === 0) log(`no inventory tab to reload (${reason})`);
   return { found: tabs.length, reloaded };
 }
 
 let dropClaimedDebounce = null;
 async function handleDropClaimed() {
-  if (dropClaimedDebounce) return;
+  if (dropClaimedDebounce) { log("inventory reload after a claim skipped: one was already scheduled in the last 60 s"); return; }
   dropClaimedDebounce = setTimeout(() => { dropClaimedDebounce = null; }, 60_000);
-  await reloadInventoryTabs(false);
+  await reloadInventoryTabs("after a claim");
 }
 
 // ============================================================================
@@ -1737,12 +1846,33 @@ async function handleChannelPlayingGame(msg, tab) {
 // (inject.js `inventoryCampaigns`), what each campaign is: either may arrive
 // first, so a late snapshot re-judges the scan that is already here.
 let lastInventoryCards = null; // { at, cards, claimed }
+const guardLogged = new Map(); // entry key -> true while its "still ACTIVE" guard was logged (logged once per engagement)
 const INVENTORY_REJUDGE_MAX_AGE_MS = 5 * 60 * 1000;
+
+// One line per Inventory GQL: how many campaigns, and for those a watch-list entry owns their status, tiers,
+// tiers claimed and the raw self.isClaimed of every tier (T/F/?) - what tells "no new GQL arrived" from "it
+// arrives but never says claimed" (0.6.27)
+async function logInventoryGql(byId) {
+  const cfg = await browser.storage.local.get(["watchList", "gameSlugMap"]);
+  const ctx = { metaById: byId, gameSlugMap: cfg.gameSlugMap || {}, activeSlugs: new Set() };
+  const seen = new Set();
+  const parts = [];
+  for (const g of cfg.watchList || []) {
+    for (const c of Object.values(byId)) {
+      if (!entryOwnsCard(g, { campaignId: c.id, slug: null }, ctx)) continue;
+      seen.add(c.id);
+      parts.push(`${g.slug}: "${c.name}" ${c.status} tiers=${c.tiers} claimed=${c.tiersClaimed} isClaimed=[${c.claimFlags == null ? "n/a" : c.claimFlags}]`);
+    }
+  }
+  const total = Object.keys(byId).length;
+  log(`[inventory GQL] ${total} campaign(s) in progress;`, parts.length ? parts.join("; ") : "none owned by a watch-list entry");
+}
 
 async function handleInventoryCampaigns(signal) {
   const byId = {};
   for (const c of signal.campaigns || []) if (c && c.id) byId[c.id] = c;
   await browser.storage.local.set({ inventoryCampaigns: { at: Date.now(), byId } });
+  await logInventoryGql(byId).catch(() => {});
   if (lastInventoryCards && Date.now() - lastInventoryCards.at < INVENTORY_REJUDGE_MAX_AGE_MS) {
     await mergeInventoryProgress(lastInventoryCards.cards, lastInventoryCards.claimed, { replay: true });
   }
@@ -1825,6 +1955,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
       }
       if (entryPlaysWrongGame(game, progress[key]) !== entryPlaysWrongGame(game, agg)) anyJustFinished = true; // parked <-> watching: re-run the scheduler
       progress[key] = { ...agg, updatedAt: Date.now(), missingScans: 0 };
+      guardLogged.delete(key); // its card is back: a later guard is news again
       if ((agg.allComplete || agg.expired) && watchTabs[key]) {
         await closeWatchTab(watchTabs, key);
         delete watchMeta[key];
@@ -1845,7 +1976,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
     for (const game of watchList) {
       const key = game.slug;
       if (matchedKeys.has(key)) continue;
-      const p = progress[key];
+      let p = progress[key];
       if (!p || p.allComplete || p.expired || !(p.total > 0)) continue;
 
       // The Inventory GQL says every tier is claimed: done, even if it still lists the campaign as
@@ -1864,14 +1995,52 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
         continue;
       }
 
-      if ((p.campaignIds || []).some((id) => metaById[id] && metaById[id].status === "ACTIVE")) {
-        // still in progress as far as Twitch says: the card is merely not readable now
-        const { probablyDone, probablyDoneSince, ...rest } = p;
-        progress[key] = { ...rest, missingScans: 0 };
-        continue;
+      const missingScans = (p.missingScans || 0) + (replay ? 0 : 1);
+      const activeIds = (p.campaignIds || []).filter((id) => metaById[id] && metaById[id].status === "ACTIVE");
+      if (activeIds.length > 0) {
+        // The GQL still lists a campaign of this entry as ACTIVE without every tier claimed (or stale).
+        // 0.6.27: that no longer silences the entry for ever.
+        //  1. The Claimed section decides at once when the last reading had every tier at 100% (a claim
+        //     pending or done) and it lists every reward in the right count - a same-named reward of an
+        //     older campaign cannot do that for a card that still had a tier below 100%.
+        //  2. Otherwise wait for the GQL (GUARD_TIMEOUT_MS), then fall through to the normal path below.
+        if (missingScans < REQUIRED_MISSING_SCANS) {
+          progress[key] = { ...p, missingScans };
+          continue;
+        }
+        const gqlText = activeIds.map((id) => `${metaById[id].tiersClaimed}/${metaById[id].tiers} isClaimed=[${metaById[id].claimFlags == null ? "n/a" : metaById[id].claimFlags}]`).join(", ");
+        const snapAge = cfg.inventoryCampaigns && cfg.inventoryCampaigns.at ? Math.round((Date.now() - cfg.inventoryCampaigns.at) / 60_000) : null;
+        const early = claimedConfirmsEntry(p, claimedMap);
+        if (p.allTiersFull && early.confirmed) {
+          const { probablyDone, probablyDoneSince, guardSince, guardTimedOut, ...rest } = p;
+          progress[key] = { ...rest, claimed: p.total, allComplete: true, claimedDecided: true, missingScans: 0, updatedAt: Date.now() };
+          guardLogged.delete(key);
+          if (watchTabs[key]) {
+            await closeWatchTab(watchTabs, key);
+            delete watchMeta[key];
+            delete dropSignals[key];
+          }
+          anyJustFinished = true;
+          log(key, `card gone from In Progress, every tier was at 100% and the Claimed section lists all ${p.tierNames.length} reward(s) - confirmed fully claimed (${p.total}/${p.total}) although the Inventory GQL still lists the campaign as ACTIVE (${gqlText})`);
+          continue;
+        }
+        const guardSince = p.guardSince || Date.now();
+        if (Date.now() - guardSince < GUARD_TIMEOUT_MS) {
+          if (!guardLogged.has(key)) {
+            guardLogged.set(key, true);
+            log(key, `card gone from In Progress but the Inventory GQL still lists its campaign(s) as ACTIVE (${gqlText}) - waiting up to`,
+              Math.round(GUARD_TIMEOUT_MS / 60_000), `min for it; last reading ${p.claimed}/${p.total}, every tier at 100%: ${!!p.allTiersFull}, tierNames ${JSON.stringify(p.tierNames || [])}, Claimed section ${claimedMap ? "read" : "unavailable"}${early.missing.length ? ", missing from it " + JSON.stringify(early.missing) : ""}, GQL snapshot age ${snapAge == null ? "?" : snapAge + " min"}`);
+          }
+          progress[key] = { ...p, missingScans, guardSince };
+          continue;
+        }
+        if (!p.guardTimedOut) {
+          log(key, `card gone from In Progress for ${Math.round((Date.now() - guardSince) / 60_000)} min while the Inventory GQL still lists its campaign(s) as ACTIVE (${gqlText}, snapshot ${snapAge == null ? "?" : snapAge + " min"} old) - not waiting for it any longer: the Claimed section decides (confirmed, else probably done, inferred done after`, Math.round(PROBABLY_DONE_TIMEOUT_MS / 60_000), "min)");
+        }
+        p = { ...p, guardSince, guardTimedOut: true };
+        guardLogged.delete(key);
       }
 
-      const missingScans = (p.missingScans || 0) + (replay ? 0 : 1);
       if (missingScans < REQUIRED_MISSING_SCANS) {
         progress[key] = { ...p, missingScans };
         continue;
@@ -2695,7 +2864,7 @@ browser.alarms.onAlarm.addListener(async (alarm) => {
 
   if (alarm.name === RELOAD_ALARM) {
     try {
-      const { found } = await reloadInventoryTabs(true);
+      const { found } = await reloadInventoryTabs("scheduled");
       if (found === 0) await serialized(openInventoryIfMissing);
     } catch (e) {
       log("reload failed:", e);

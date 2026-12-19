@@ -452,7 +452,8 @@ async function renderGameStatus() {
   if (!$claimWarning.hidden) $claimWarning.textContent = t("claim_fail_warning", { n: claimStreak });
   // a claim refused because the game account is not connected: one line per game/reward
   $notLinkedWarnings.replaceChildren();
-  for (const e of Array.isArray(cfg.claimNotLinked) ? cfg.claimNotLinked : []) {
+  // only for games on the watch list (0.6.27): a reward of a game you do not track is not your concern here
+  for (const e of (Array.isArray(cfg.claimNotLinked) ? cfg.claimNotLinked : []).filter((x) => claimGameOnList(x, watchList))) {
     const box = document.createElement("div");
     box.className = "claim-warning";
     box.append(t("claim_not_linked_warning", { game: claimEntryLabel(e) || "Twitch" })); // "<game> - <reward>", never the key
@@ -466,7 +467,7 @@ async function renderGameStatus() {
   }
   // a claim Twitch accepted whose game account is not linked: claimed, but it will not arrive in-game
   $linkReminders.replaceChildren();
-  for (const e of Array.isArray(cfg.claimLinkReminders) ? cfg.claimLinkReminders : []) {
+  for (const e of (Array.isArray(cfg.claimLinkReminders) ? cfg.claimLinkReminders : []).filter((x) => claimGameOnList(x, watchList))) {
     const box = document.createElement("div");
     box.className = "claim-warning";
     box.append(t("claim_link_reminder", { game: e.game || "Twitch", reward: e.reward || rewardNameOfKey(e.key) || "?" }));

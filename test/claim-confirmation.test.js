@@ -66,9 +66,9 @@ async function testTheCardParserKeepsEveryTiersNameAndClaimedFlag() {
   });
   assert.strictEqual(cards.length, 1);
   assert.deepStrictEqual(cards[0].tiers, [
-    { name: "Boots", claimed: true },
-    { name: "Boots", claimed: false }, // 100% but there is no second Boots in Claimed (one-for-one, as in 0.6.8)
-    { name: "Hat", claimed: false },
+    { name: "Boots", claimed: true, full: true },
+    { name: "Boots", claimed: false, full: true }, // 100% but there is no second Boots in Claimed (one-for-one, as in 0.6.8)
+    { name: "Hat", claimed: false, full: false },
   ]);
   assert.strictEqual(cards[0].claimed, 1);
   console.log("  OK  content.js: every tier's reward name and claimed flag is kept (duplicate names matched one-for-one)");

@@ -3203,3 +3203,71 @@ release will be 0.6.26 (manifest + `BUILD_MARKER` bump only). The relay
 ## 0.6.26 - released to the LISTED channel (2026-10-03)
 
 0.6.26 = 0.6.25 (tested unlisted) + the pinned last-game display fix (`cbe5b6f`). `BUILD_MARKER` `2026-10-03-r6`, built from `b259df4` (code) with the release notes of `docs/release-notes-0.6.26.md` as the AMO release notes (`npm run submit:listed -- --release-notes=...`; `submit-amo.js` puts the text after the first line of dashes into `version.release_notes`, en-US). AMO limits release notes to 3000 characters: the first attempt was refused by validation (nothing uploaded, nothing recorded), the notes were shortened (the `sessions` permission section kept in full, the rest condensed) and the script now checks the limit before uploading. AMO signed it at once (no manual review pause): `web-ext-artifacts/33d37586a96d443fa884-0.6.26.xpi`, recorded in the local ledger.
+
+## 0.6.27 - a row stuck at 4/5 for 22 hours: the "still ACTIVE" guard no longer waits for ever; diagnostics; unwatched games' not-linked claims
+
+**Real report (0.6.26, auto-report issue #41, 2026-12-19).** Division 2: five rewards claimed between 03:19 and 06:34
+UTC (the log's `claim went through` lines), all of them in the inventory's Claimed section, yet the popup row stayed
+at the last reading (claimed 4 of the card's tiers) and verify said `no fresh inventory reading yet` for 22 hours
+while the extension kept watching a channel for a finished campaign.
+
+**Cause (found by reading the code and reproducing it with the real background.js).** When a card leaves "In
+Progress" and the Inventory GQL still lists its campaign as ACTIVE without every tier `isClaimed: true` (or says
+nothing about claims), `mergeInventoryProgress` skipped the entry on every scan: no log line, no `updatedAt`, no
+timeout (`background.js` 0.6.26, the `.some(... "ACTIVE")` block of the missing-card reconciliation). The Claimed
+section, which lists every reward, was never consulted. The log of the report cannot tell which of two causes made the
+GQL keep the campaign unfinished: (D) no new Inventory GQL arrived for 22 hours, or (A) it arrives but a tier's
+`self.isClaimed` is never `true` even after a claim (no capture has ever shown a `true`). The log had neither the GQL's
+values nor the reloads, so this build records them (below). The other hypotheses of the investigation were checked
+and are not the cause: the tier names matched the Claimed names (the first four counted), the Claimed list is newest
+first (the new reward is on the first page), `gameIdMap` is persistent and the card had matched, and the 0.6.25 claim
+key fix is a different code path from the entry's `claimed` count.
+
+**Fix 1 - the Claimed section decides while the GQL is ACTIVE.** Before the guard, `claimedConfirmsEntry` runs when
+the last reading of the entry had EVERY tier at 100% (new `allTiersFull`, from a `full` flag per tier that
+content.js's `parseInventoryCampaigns` now keeps) and the card has been missing for `REQUIRED_MISSING_SCANS` scans:
+the Claimed section must list every reward in the right count (one entry per tier). Then it is done (`claimed =
+total`, `claimedDecided`, tab closed, logged with the GQL's flags). A same-named reward of an older campaign cannot
+do this for a card that still had a tier below 100% (test), and a progress record written by 0.6.26 (no
+`allTiersFull`) never decides early.
+
+**Fix 2 - a timeout on the guard.** Card gone + GQL ACTIVE-not-all-claimed for `GUARD_TIMEOUT_MS` (45 min, three
+reload cycles) falls through to the normal path: the Claimed section confirms -> done; otherwise "probably done" and
+the existing 30-minute rule infers done (`inferredDone`). The guard is logged once when it engages (claimed/total,
+every-tier-at-100%, tierNames, what the Claimed section lacks, the GQL snapshot's age and per-tier flags) and once
+when it gives up. Not done: B (using the GQL's `tiersClaimed/tiers` as the main count) - it waits until the log shows
+that `isClaimed` becomes `true` after a claim.
+
+**Diagnostics (permanent).**
+- Every Inventory GQL logs `[inventory GQL] N campaign(s) in progress; <entry>: "<campaign>" <status> tiers=T
+  claimed=C isClaimed=[TTTTF]` for the campaigns a watch-list entry owns (`claimFlags`, from inject.js: T true, F
+  false, ? missing / not a boolean, per tier in order).
+- Every inventory tab reload is logged with its reason (`scheduled` / `after a claim`), and so is every skip (the tab is
+  the active tab of the user's own window, no tab to reload, the 60-second debounce after a claim).
+- `BUILD_MARKER` and the manifest version are in the lifecycle buffer (never pushed out), so every report starts with
+  them (before, only the browser console had them).
+- Bug reports and the exported file end with `=== state dump ===`: `campaignProgress` of every watch-list entry (claimed,
+  total, flags, tierNames, campaign ids, times), the Inventory GQL's campaigns (status, tiers, tiersClaimed, raw
+  isClaimed, snapshot time) and the latest Claimed map (names + counts, first 200) with the time it was read.
+
+**Claims of games that are not on the watch list (e.g. Genshin, account not linked).** The claim scan has never been
+limited to the watch list: every claim button on the inventory is clicked. When Twitch accepts the claim and says
+"connect your account", the reward lands in Claimed and nothing more is clicked; when it really refuses (the button
+stays), the reward was stopped for the browser session only, so every new Firefox session clicked it once more and put
+one more warning in the popup (`claimNotLinked` has no cap, one line per reward). Now (a) the popup shows not-linked
+warnings and link reminders only for games on the watch list (a record whose game is unknown is still shown), and
+(b) a refusal for a game that is not on the list is remembered in `storage.local` `claimNotLinkedMemo` (key ->
+game, slugs, reward, time; at most 100) across sessions: `claimAsk` says no (`not-linked-remembered`, logged once per
+reward), until the account is seen linked (`ViewerDropsDashboard` says `accountConnected`), the reward goes through
+anyway, or the game is added to the list. A game on the list is retried once per session, as before. Warning records
+carry `slugs` (every slug the game is known by) so a renamed game is matched correctly.
+
+**Tests.** New `guard-and-claim-memo.test.js` (10 cases): card gone + GQL ACTIVE with an unclaimed tier + Claimed
+complete = done; card gone + GQL ACTIVE + Claimed incomplete for over 45 min = probably done and then inferred done
+(logged once, never silent); the Claimed section still confirms after the wait; a same-named old reward is not a false
+done (a guard: it also passes on 0.6.26); a 0.6.26 record never decides early; GQL / reload / BUILD_MARKER / state dump
+diagnostics; an unwatched game refused as not-linked is not clicked again after a new session and is forgotten when
+linked or added to the list; a watched game is still retried; a success forgets the memo; the popup shows the warnings
+only for games on the list. All but the guard cases fail on the 0.6.26 sources. Existing tests were adapted to the new
+fields (`full`, `claimFlags`, `slugs`, the report's state dump) and to the rule that a game must be on the list to be
+warned about. `BUILD_MARKER` -> `2026-12-19-r1`, `manifest.json` -> 0.6.27.
