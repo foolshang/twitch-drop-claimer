@@ -256,6 +256,41 @@ function allLogLines() {
 // What a bug report adds to the log (0.6.27): the state the log lines cannot show - the progress record of every
 // watch-list entry, a summary of the Inventory GQL's campaigns and the latest Claimed section with the time it was
 // read. A stuck row could not be diagnosed without it.
+// What real use has answered so far (0.6.30), kept across restarts: did the Inventory GQL's isClaimed ever turn true
+// (and after a claim), did earnedDropRewards' campaign ids match the cards'. Read-modify-write one at a time.
+let diagFactsChain = Promise.resolve();
+function diagFactsUpdate(fn) {
+  const run = diagFactsChain.then(async () => {
+    const { diagFacts } = await browser.storage.local.get("diagFacts");
+    const f = { ...(diagFacts || {}) };
+    if (fn(f) !== false) await browser.storage.local.set({ diagFacts: f });
+  });
+  diagFactsChain = run.catch(() => {});
+  return diagFactsChain;
+}
+const noteDiagClaim = () => diagFactsUpdate((f) => { f.claimsObserved = (f.claimsObserved || 0) + 1; f.lastClaimAt = Date.now(); });
+const noteDiagIdCheck = (idCheck) => diagFactsUpdate((f) => { if (f.idCheck === idCheck) return false; f.idCheck = idCheck; f.idCheckAt = Date.now(); });
+const noteDiagInventory = (campaigns) => diagFactsUpdate((f) => {
+  const anyTrue = campaigns.some((c) => c && c.tiersClaimed > 0);
+  if (f.lastClaimAt) { if (anyTrue) f.trueAfterClaim = true; else f.readsAfterClaimNoTrue = (f.readsAfterClaimNoTrue || 0) + 1; f.readsAfterClaim = (f.readsAfterClaim || 0) + 1; }
+  if (anyTrue && !f.isClaimedTrueAt) f.isClaimedTrueAt = Date.now();
+  else if (!f.lastClaimAt) return false;
+});
+
+// the diagnostics summary (shared.js buildDiagnostics) of what is stored right now: in every bug report's state dump
+// and in the popup's "Export diagnostics" file
+async function diagnosticsObject() {
+  const cfg = await browser.storage.local.get(["inventoryDiag", "inventoryCampaigns", "watchList", "gameSlugMap", "earnedRewards", "diagFacts"]);
+  return buildDiagnostics({
+    version: browser.runtime.getManifest().version, build: BUILD_MARKER, now: Date.now(),
+    inventoryDiag: cfg.inventoryDiag, byId: cfg.inventoryCampaigns && cfg.inventoryCampaigns.byId, watchList: cfg.watchList,
+    gameSlugMap: cfg.gameSlugMap, earned: cfg.earnedRewards, facts: cfg.diagFacts,
+  });
+}
+async function exportDiagnosticsToFile() {
+  return saveTextFile(DIAGNOSTICS_FILENAME, JSON.stringify(await diagnosticsObject(), null, 2) + "\n", "application/json");
+}
+
 const STATE_DUMP_HEADER = "=== state dump ===";
 const STATE_DUMP_MAX_CLAIMED = 200;
 async function stateDumpLines() {
@@ -283,6 +318,7 @@ async function stateDumpLines() {
         lines.push(`  ${JSON.stringify({ id: c.id, name: c.name, game: c.gameName, status: c.status, tiers: c.tiers, tiersClaimed: c.tiersClaimed, isClaimed: c.claimFlags == null ? null : c.claimFlags, channels: c.channels ? c.channels.length : null })}`);
       }
     }
+    lines.push("diagnostics: " + JSON.stringify(await diagnosticsObject()));
     const er = cfg.earnedRewards;
     if (!er || !er.byCampaign) lines.push("earnedDropRewards: (none read)");
     else lines.push(`earnedDropRewards: read at ${iso(er.at)}, ${er.total} claimed in ${er.campaigns} campaign(s), id check ${earnedIdCheck || "not yet"}; for the campaigns above: ${JSON.stringify(Object.fromEntries(Object.keys((inv && inv.byId) || {}).map((id) => [id, er.byCampaign[id] ? er.byCampaign[id].n : 0])))}`);
@@ -330,13 +366,16 @@ function logOnChange(key, state, ...args) {
 // downloads.search() rather than asserting one, so the popup can show where
 // the file actually landed instead of guessing wrong.
 const DEBUG_LOG_FILENAME = "twitch-drop-claimer-debug.log";
+const DIAGNOSTICS_FILENAME = "twitch-drop-claimer-diagnostics.json";
 async function exportDebugLogToFile() {
-  const text = (await allLogLinesWithState()).join("\n") + "\n";
-  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  return saveTextFile(DEBUG_LOG_FILENAME, (await allLogLinesWithState()).join("\n") + "\n", "text/plain");
+}
+async function saveTextFile(filename, text, mime) {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
   try {
     const id = await browser.downloads.download({
       url,
-      filename: DEBUG_LOG_FILENAME,
+      filename,
       conflictAction: "overwrite",
       saveAs: false,
     });
@@ -1175,6 +1214,7 @@ async function reloadInventoryTabs(reason) {
 
 let dropClaimedDebounce = null;
 async function handleDropClaimed() {
+  noteDiagClaim().catch(() => {});
   if (dropClaimedDebounce) { log("inventory reload after a claim skipped: one was already scheduled in the last 60 s"); return; }
   dropClaimedDebounce = setTimeout(() => { dropClaimedDebounce = null; }, 60_000);
   await reloadInventoryTabs("after a claim");
@@ -1933,6 +1973,7 @@ function noteEarnedMatch(ids, earned, where) {
   const hit = ids.filter((id) => earned.byCampaign[id]);
   if (hit.length > 0 && earnedIdCheck !== "match") {
     earnedIdCheck = "match";
+    noteDiagIdCheck("MATCH");
     log(`[earnedDropRewards] campaign ids MATCH ${where}: ${hit.length} of ${ids.length} campaign id(s) are in it (e.g. ${hit[0]} with ${earned.byCampaign[hit[0]].n} claimed) - used as the claimed count`);
   }
 }
@@ -1943,10 +1984,12 @@ async function handleInventoryCampaigns(signal) {
   const set = { inventoryCampaigns: { at: Date.now(), byId } };
   const earned = signal.earned && signal.earned.ok ? { ...signal.earned, at: Date.now() } : null;
   set.earnedRewards = earned;
+  if (signal.diag && typeof signal.diag === "object") set.inventoryDiag = { at: Date.now(), structure: signal.diag.structure || null, campaigns: signal.diag.campaigns || {} };
   if (signal.emptyWhy && Object.keys(byId).length === 0) {
     log(`[inventory GQL] dropCampaignsInProgress is ${signal.emptyWhy} in a normal response (no errors, inventory present) - an EMPTY snapshot: the stored campaigns are cleared`);
   }
   await browser.storage.local.set(set);
+  await noteDiagInventory(Object.values(byId)).catch(() => {});
   if (earned) {
     const text = `${earned.total} claimed in ${earned.campaigns} campaign(s) of ${earned.edges} item(s), newest ${earned.newestAt ? new Date(earned.newestAt).toISOString() : "?"}, oldest ${earned.oldestAt ? new Date(earned.oldestAt).toISOString() : "?"}, newest first: ${earned.newestFirst}, pageInfo: ${earned.pageInfo}`;
     if (text !== lastEarnedLog) { lastEarnedLog = text; log("[earnedDropRewards]", text); }
@@ -2017,6 +2060,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
         const orphan = campaigns.find((c) => c && c.campaignId && c.claimed > 0 && !earned.byCampaign[c.campaignId]);
         if (orphan && earnedIdCheck !== "mismatch") {
           earnedIdCheck = "mismatch";
+          noteDiagIdCheck("DO NOT MATCH");
           log(`[earnedDropRewards] campaign ids DO NOT MATCH the page's: a card shows ${orphan.claimed} claimed tier(s) but its campaign id is not in earnedDropRewards (${earned.campaigns} campaign(s) there) and no id ever matched - NOT used, the Claimed section's names stay the claimed count`);
         }
       }
@@ -3059,6 +3103,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
     case "reportBug":
       return reportBugToGitHub();
+
+    case "exportDiagnostics":
+      return exportDiagnosticsToFile();
 
     case "directoryPicked":
       return handleDirectoryPicked(msg.slug, msg.channel, sender.tab);

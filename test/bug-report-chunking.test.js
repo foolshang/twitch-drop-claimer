@@ -31,7 +31,10 @@ function makeSandbox({ failOnCall } = {}) {
     setTimeout, clearTimeout, setInterval, clearInterval,
     TextEncoder, URL: globalThis.URL, Blob: globalThis.Blob,
     fetch: async (url, opts) => {
-      posts.push({ url, opts, body: JSON.parse(opts.body), bytes: Buffer.byteLength(opts.body, "utf8") });
+      // the state dump's diagnostics line carries the build and time (0.6.30): compared as a fixed placeholder
+      const parsed = JSON.parse(opts.body);
+      if (typeof parsed.log === "string") parsed.log = parsed.log.replace(/\ndiagnostics: [^\n]*/, "\ndiagnostics: <summary>");
+      posts.push({ url, opts, body: parsed, bytes: Buffer.byteLength(opts.body, "utf8") });
       if (failOnCall && posts.length === failOnCall) {
         return { ok: false, status: 429, json: async () => ({ ok: false, error: "rate limited, try again later" }) };
       }
@@ -77,7 +80,7 @@ const fillBuffer = (ctx, lines) => {
 const REPORT_HEAD = "=== window / session lifecycle (kept separately, never pushed out) ===\n(none yet)\n=== log ===\n";
 
 // and what it carries after the ring (0.6.27): the state dump (nothing read yet in these sandboxes)
-const REPORT_TAIL = "\n=== state dump ===\ninventoryCampaigns: (no Inventory GQL read yet)\nearnedDropRewards: (none read)\nClaimed section: (no inventory scan since the background page loaded)";
+const REPORT_TAIL = "\n=== state dump ===\ninventoryCampaigns: (no Inventory GQL read yet)\ndiagnostics: <summary>\nearnedDropRewards: (none read)\nClaimed section: (no inventory scan since the background page loaded)";
 
 const realisticLines = (n, extra = "") =>
   Array.from({ length: n }, (_, i) =>

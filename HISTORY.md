@@ -3364,3 +3364,28 @@ the extractor's `benefits`, the bug-report tail. `BUILD_MARKER` -> `2026-12-19-r
 Signed to the UNLISTED channel on 2026-12-19 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
 `web-ext-artifacts/33d37586a96d443fa884-0.6.29.xpi`, built from `ad4320b` (`BUILD_MARKER` `2026-12-19-r3`); the version is in the local,
 git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel.
+
+## 0.6.30 - the extension collects the open questions itself: diagnostics summary + "Export diagnostics"
+
+**Why.** The read-only capture of 2026-12-19 (a copy of the user's profile, an automated Firefox, README's one-off exception) was
+followed by an integrity flag, exactly like 2026-09-30. Two for two: the README rule against live tests with a copy of a real
+profile is now permanent and has no exception ("not even once, not even read-only"). What is still unknown about the real responses
+is gathered by the extension itself, passively, in the user's normal Firefox.
+
+**What it keeps** (`buildDiagnostics` in shared.js; inject.js sends the raw material with every Inventory snapshot, the background
+stores it as `inventoryDiag`): the response's STRUCTURE (key names, value types, array lengths - never a value, depth/width capped),
+per campaign a watch-list entry owns its id, status, start/end, each tier's raw `isClaimed` (true / false / null) and reward ids, per
+campaign id the number of CLAIMED `earnedDropRewards` items with the newest / oldest `earnedAt`, list length and whether `pageInfo`
+exists, and `answers` from real use, persisted in `diagFacts`: whether `isClaimed` was ever true, whether it turned true after a
+claim (and how many Inventory reads followed a claim without one), and whether `earnedDropRewards`' campaign ids `MATCH` / `DO NOT
+MATCH` the cards' (or are "not yet seen"). No token, user id, names or raw list.
+**Where it goes.** One `diagnostics: {...}` line in every bug report's `=== state dump ===`, and a popup button "Export diagnostics"
+(9 languages) that saves the same object to `twitch-drop-claimer-diagnostics.json` in the download folder - local only, nothing sent.
+A claim is counted from the page's `dropClaimed` message, so "after a claim" is only as exact as that message; if the claimed
+campaign leaves the in-progress list at once, no later read can show a true for it - the answer then stays "no" and says so.
+
+**Tests.** New `diagnostics.test.js` (5 cases): the summary holds the structure, owned campaigns, tiers, benefit ids and earned counts
+and none of a user id, token, reward name or raw list (planted in the fake response); the answers (`isClaimed` true after a claim,
+MATCH / DO NOT MATCH); a bug report's state dump carries the same object; the export writes a file with the same content; the popup
+button. Adapted: the bug-report chunk test compares the diagnostics line as a placeholder, the BUILD_MARKER regex.
+`BUILD_MARKER` -> `2026-12-20-r1`, `manifest.json` -> 0.6.30. New popup strings in all 9 languages (i18n.js edited byte-safely: mixed line endings).

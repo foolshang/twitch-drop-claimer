@@ -125,7 +125,7 @@ async function testDiagnosticsInTheLogAndTheReport() {
   assert.ok(logs(w).some((l) => /2 campaign\(s\) in progress; rust: .*isClaimed=\[TTTT\?\]/.test(l) && !/Someone else/.test(l)), "only the campaigns a watch-list entry owns are listed");
 
   const life = vm.runInContext("lifecycleLogBuffer.slice()", w.bg.ctx);
-  assert.ok(life.some((l) => /BUILD_MARKER 2026-12-19-r\d/.test(l)), "BUILD_MARKER is logged at load, in the lifecycle buffer: " + life.join("|"));
+  assert.ok(life.some((l) => /BUILD_MARKER 2026-12-\d\d-r\d/.test(l)), "BUILD_MARKER is logged at load, in the lifecycle buffer: " + life.join("|"));
 
   await goneScans(w, [[GENERAL.name, 1]], 1);
   const dump = (await vm.runInContext("stateDumpLines()", w.bg.ctx)).join("\n");

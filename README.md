@@ -228,6 +228,25 @@ failures continue for over a minute or a second operation fails too). If live te
 fresh profile - never someone's real one. Everything the extension does can be
 checked with the fake-DOM / fake-clock tests below.
 
+**This is permanent, and it has no one-off exceptions.** On 2026-12-19 a single
+read-only capture of the Inventory GQL response, made from a copy of a real
+profile with an automated Firefox, was followed by an integrity flag - exactly
+as on 2026-09-30. So: never capture data that way again, not even once, not even
+read-only, not even with the extension removed from the copy. What is not known
+about the real Twitch responses is collected by the extension itself, passively,
+in the user's normal Firefox: `inject.js` already reads the Inventory GQL, and
+the background keeps a safe **diagnostics summary** of it - the response's
+structure (key names, types, array lengths; never a value), per campaign a
+watch-list entry owns its id, status, start/end, tiers with `isClaimed` and
+reward ids, per campaign id how many `earnedDropRewards` are CLAIMED with the
+newest/oldest time, and what real use answered (did `isClaimed` ever turn true
+after a claim; do `earnedDropRewards`' campaign ids MATCH the cards' or not).
+No token, no user id, no names, no raw list. It is in every bug report (the
+`diagnostics:` line of `=== state dump ===`) and the popup's **Export
+diagnostics** button writes the same summary to a local file
+(`twitch-drop-claimer-diagnostics.json`, in the browser's download folder) -
+never sent anywhere - so it can be handed over without filing an issue.
+
 ## Permissions
 
 `alarms`, `tabs`, `storage`, `downloads`, `sessions`, and host access to

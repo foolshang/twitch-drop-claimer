@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-12-19-r3";
+const BUILD_MARKER = "2026-12-20-r1";
 
 const ALIASES = {
   // Path of Exile
@@ -432,6 +432,58 @@ function earnedConfirmsEntry(progress, earned, ctx = {}) {
   const counts = {};
   for (const id of ids) counts[id] = earnedCampaignCount(earned, id, { verified: false }); // absent = unknown here, never "0 so not done"
   return { confirmed: ids.every((id) => counts[id] != null && counts[id] >= totals[id]), counts };
+}
+
+// ---- diagnostics (0.6.30) ----------------------------------------------------------------------------
+// A safe summary of what the Inventory GQL last said, for a bug report's state dump and the popup's "Export
+// diagnostics" file (the same object): the response's STRUCTURE (names / types / lengths, no values), per campaign a
+// watch-list entry owns its id, status, start / end, tiers with the raw isClaimed and the reward ids, per campaign
+// id the number of CLAIMED items of earnedDropRewards with the newest / oldest time, and what real use answered:
+// did isClaimed ever turn true after a claim, did earnedDropRewards' campaign ids match the cards'.
+// Never: a token, the user id, a name list, the raw earned list.
+// d: { version, build, now, inventoryDiag, byId, watchList, gameSlugMap, earned, facts }
+function buildDiagnostics(d) {
+  const iso = (t) => (typeof t === "number" ? new Date(t).toISOString() : null);
+  const byId = (d.byId && typeof d.byId === "object") ? d.byId : {};
+  const diagById = (d.inventoryDiag && d.inventoryDiag.campaigns) || {};
+  const ctx = { metaById: byId, gameSlugMap: d.gameSlugMap || {}, activeSlugs: new Set() };
+  const seen = new Set();
+  const campaigns = [];
+  for (const g of d.watchList || []) {
+    for (const c of Object.values(byId)) {
+      if (!c || seen.has(c.id) || !entryOwnsCard(g, { campaignId: c.id, slug: null }, ctx)) continue;
+      seen.add(c.id);
+      const tiers = diagById[c.id] || [];
+      campaigns.push({
+        entry: g.slug, id: c.id, status: c.status, startAt: iso(c.startAt), endAt: iso(c.endAt),
+        tiers: tiers.length ? tiers.map((t) => ({ isClaimed: t.claimed, benefits: t.benefits })) : (c.claimFlags ? String(c.claimFlags).split("").map((f) => ({ isClaimed: f === "T" ? true : f === "F" ? false : null, benefits: [] })) : []),
+        benefitCount: typeof c.benefits === "number" ? c.benefits : null,
+      });
+    }
+  }
+  const er = d.earned && d.earned.byCampaign ? d.earned : null;
+  const earned = er ? {
+    readAt: iso(er.at), claimedItems: er.total, campaigns: er.campaigns, listLength: er.edges,
+    newestEarnedAt: iso(er.newestAt), oldestEarnedAt: iso(er.oldestAt), newestFirst: er.newestFirst, pageInfo: er.pageInfo,
+    claimedPerCampaign: Object.fromEntries(Object.entries(er.byCampaign).map(([id, r]) => [id, r.n])),
+  } : null;
+  const f = d.facts || {};
+  return {
+    diagnostics: "twitch-drop-claimer", version: d.version || null, build: d.build || null, generatedAt: iso(d.now),
+    inventory: d.inventoryDiag ? { snapshotAt: iso(d.inventoryDiag.at), structure: d.inventoryDiag.structure || null } : null,
+    campaignsOwnedByWatchList: campaigns,
+    earnedDropRewards: earned,
+    answers: {
+      isClaimedEverTrue: !!f.isClaimedTrueAt,
+      isClaimedFirstTrueAt: iso(f.isClaimedTrueAt),
+      isClaimedTrueAfterAClaim: !!f.trueAfterClaim,
+      claimsObserved: f.claimsObserved || 0,
+      inventoryReadsAfterAClaim: f.readsAfterClaim || 0,
+      inventoryReadsAfterAClaimWithoutATrue: f.readsAfterClaimNoTrue || 0,
+      earnedCampaignIdsMatchCards: f.idCheck || "not yet seen",
+      earnedCampaignIdCheckAt: iso(f.idCheckAt),
+    },
+  };
 }
 
 // The game slugs the entries of the watch list are about (a pinned channel: the game it was last seen playing)

@@ -332,6 +332,33 @@
     };
   }
 
+  // The STRUCTURE of the response and nothing else (0.6.30): key names, value types, array lengths - never a
+  // value, so no token, user id, name or list content can be in it. Capped in depth and width.
+  function structureOf(v, depth = 0) {
+    if (v === null) return "null";
+    if (Array.isArray(v)) return depth >= 8 ? { "[]": v.length } : { "[]": v.length, item: v.length ? structureOf(v[0], depth + 1) : null };
+    if (typeof v === "object") {
+      if (depth >= 8) return "{...}";
+      const out = {};
+      for (const k of Object.keys(v).slice(0, 60)) out[k] = structureOf(v[k], depth + 1);
+      return out;
+    }
+    return typeof v;
+  }
+  // what the diagnostics keep of every campaign: its tiers' raw isClaimed (true / false / null = not a boolean) and
+  // the benefit (reward) ids of each tier. Public campaign / reward ids only.
+  function campaignDiag(list) {
+    const out = {};
+    for (const c of list) {
+      if (!c || !c.id) continue;
+      out[String(c.id)] = (Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : []).map((d) => ({
+        claimed: d && d.self && typeof d.self.isClaimed === "boolean" ? d.self.isClaimed : null,
+        benefits: (d && Array.isArray(d.benefitEdges) ? d.benefitEdges : []).map((e) => e && e.benefit && e.benefit.id ? String(e.benefit.id) : null).filter(Boolean),
+      }));
+    }
+    return out;
+  }
+
   const CAMPAIGN_EXTRACTORS = {
     Inventory(body) {
       const why = inventoryUnreadableWhy(body);
@@ -376,7 +403,7 @@
             claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
           };
         });
-      return { kind: "inventoryCampaigns", campaigns, emptyWhy, earned: earnedSummary(inv), shape: inventoryShape(inv, list) };
+      return { kind: "inventoryCampaigns", campaigns, emptyWhy, earned: earnedSummary(inv), diag: { structure: structureOf(body.data.currentUser.inventory), campaigns: campaignDiag(list) }, shape: inventoryShape(inv, list) };
     },
   };
 

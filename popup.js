@@ -88,6 +88,8 @@ const $gameStatusEmpty = document.getElementById("gameStatusEmpty");
 
 const $reportBug = document.getElementById("reportBug");
 const $reportBugStatus = document.getElementById("reportBugStatus");
+const $exportDiag = document.getElementById("exportDiag");
+const $exportDiagStatus = document.getElementById("exportDiagStatus");
 const $autoOff = document.getElementById("autooff");
 const $status = document.getElementById("status");
 const $uiLang = document.getElementById("uiLang");
@@ -772,6 +774,23 @@ $reportBug.addEventListener("click", async () => {
     $reportBugStatus.textContent = t("report_bug_failed", { err: e });
   } finally {
     $reportBug.disabled = false;
+  }
+});
+
+// "Export diagnostics" (0.6.30): the background writes the same summary a bug report carries to a local file -
+// nothing is sent anywhere, so it can be handed over without filing an issue
+$exportDiag.addEventListener("click", async () => {
+  $exportDiag.disabled = true;
+  $exportDiagStatus.textContent = t("export_diag_working");
+  try {
+    const res = await browser.runtime.sendMessage({ type: "exportDiagnostics" });
+    $exportDiagStatus.textContent = res && res.ok
+      ? t("export_diag_done", { path: res.path || "(Downloads)" })
+      : t("export_diag_failed", { err: (res && res.error) || "?" });
+  } catch (e) {
+    $exportDiagStatus.textContent = t("export_diag_failed", { err: e });
+  } finally {
+    $exportDiag.disabled = false;
   }
 });
 
