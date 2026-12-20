@@ -3389,3 +3389,7 @@ and none of a user id, token, reward name or raw list (planted in the fake respo
 MATCH / DO NOT MATCH); a bug report's state dump carries the same object; the export writes a file with the same content; the popup
 button. Adapted: the bug-report chunk test compares the diagnostics line as a placeholder, the BUILD_MARKER regex.
 `BUILD_MARKER` -> `2026-12-20-r1`, `manifest.json` -> 0.6.30. New popup strings in all 9 languages (i18n.js edited byte-safely: mixed line endings).
+
+Signed to the UNLISTED channel on 2026-12-20 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
+`web-ext-artifacts/33d37586a96d443fa884-0.6.30.xpi`, built from `c884d41` (`BUILD_MARKER` `2026-12-20-r1`); the version is in the local,
+git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel.
