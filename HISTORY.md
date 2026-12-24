@@ -3475,3 +3475,9 @@ the reported scenario, 3a-3d (old card still on the page, old campaign ACTIVE in
 campaign, finished while waiting, no campaign id, date rules (partly done, cleared, moved, past, expired), the 3 hours WATCHED (a 10-hour gap with the PC off
 does not count; no all-done / auto-off; retry after 6 hours), the popup in 9 languages, rename / removal / restart / pinned, and the recorded shapes. The test
 harness can now fire the real `storage.onChanged` listener (`storageChanged`). `BUILD_MARKER` -> `2026-12-24-r1`, `manifest.json` -> 0.6.31.
+
+**Release (2026-12-25).** Final `BUILD_MARKER` `2026-12-25-r4`. Committed as 2eb2521 and submitted to the LISTED channel with
+`npm run submit:listed -- --release-notes=docs/release-notes-0.6.31.md` (notes: `docs/release-notes-0.6.31.md`, 1993 characters, everything since the
+last listed release 0.6.26). Manifest permissions, host permissions, content scripts and CSP checked identical to 0.6.26 (no permission prompt on update). Full suite
+42/42, lint 0 / 0 / 0. AMO: validation passed, no agreement prompt, the version was approved and the signed xpi downloaded to
+`web-ext-artifacts/33d37586a96d443fa884-0.6.31.xpi`; recorded in the git-ignored `.amo-submitted-versions.json`.
