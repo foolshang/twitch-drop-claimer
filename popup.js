@@ -43,12 +43,30 @@ function formatDateTime(ts) {
   return d.toLocaleString(i18nLocale(LANG), opts);
 }
 
-async function setGameWaitUntil(slug, ts) {
-  const cfg = await browser.storage.local.get("gameWaitUntil");
+// The date and the user's EDIT of it are written in ONE storage write. background.js starts / schedules / moves / cancels a
+// round only for an edit record (startDateEdit), never for a change of gameWaitUntil itself: that map is also rewritten by
+// the extension (a renamed slug moves its date), and a late onChanged event for such a rewrite is not the user's doing.
+// The nonce makes every edit a change; input lets the background find the entry if its slug was renamed meanwhile.
+// An edit is written ONLY when the user really changed the value: blur always commits, and a commit of the value that is
+// already there (focus + blur, the same time typed in another format, the day already selected) is not an edit.
+//  - compared with the value stored NOW for the slug (0 = none);
+//  - a popup drawn before the entry was renamed has no stored value for its slug any more: there it is compared with the
+//    value the popup was DRAWN with (`drawn`), which is also sent along (`was`).
+// Returns true if an edit was written.
+async function setGameWaitUntil(game, ts, drawn = null) {
+  const cfg = await browser.storage.local.get(["gameWaitUntil", "watchList"]);
   const gameWaitUntil = { ...(cfg.gameWaitUntil || {}) };
-  if (ts) gameWaitUntil[slug] = ts;
-  else delete gameWaitUntil[slug];
-  await browser.storage.local.set({ gameWaitUntil });
+  const next = ts || 0;
+  const stale = !(cfg.watchList || []).some((g) => g.slug === game.slug); // renamed (or removed) since the popup drew it
+  if (next === (gameWaitUntil[game.slug] || 0)) return false;
+  if (stale && next === (drawn || 0)) return false;
+  if (next) gameWaitUntil[game.slug] = next;
+  else delete gameWaitUntil[game.slug];
+  await browser.storage.local.set({
+    gameWaitUntil,
+    startDateEdit: { slug: game.slug, input: game.input || null, ts: next, was: drawn || 0, nonce: `${Date.now()}-${Math.random()}` },
+  });
+  return true;
 }
 
 // auto-watch can hold several tabs open at once now - list every twitch.tv
@@ -296,10 +314,13 @@ function waitControlEl(game, waitUntil) {
     return { h, mi };
   };
 
+  // what the popup shows as stored (updated by each commit); commits run one after the other, so change + blur is ONE edit
+  let shown = waitUntil || 0;
+  const write = async (ts) => { await setGameWaitUntil(game, ts, shown); shown = ts || 0; };
   const commit = async () => {
     if (!sel) {
       // no date chosen -> no gate; drop any stored one
-      if (waitUntil) await setGameWaitUntil(game.slug, null);
+      if (shown) await write(null);
       return;
     }
     const time = parseTime();
@@ -314,10 +335,12 @@ function waitControlEl(game, waitUntil) {
     const maxDay = new Date(sel.y, sel.m + 1, 0).getDate();
     const day = Math.min(sel.d, maxDay);
     const ts = new Date(sel.y, sel.m, day + (nextDay ? 1 : 0), h, mi, 0, 0).getTime();
-    if (!Number.isNaN(ts)) await setGameWaitUntil(game.slug, ts);
+    if (!Number.isNaN(ts)) await write(ts);
   };
-  timeField.addEventListener("change", commit);
-  timeField.addEventListener("blur", async () => { await commit(); setTimeout(renderDeferredStatus, 0); });
+  let commitChain = Promise.resolve();
+  const commitInOrder = () => (commitChain = commitChain.then(commit, commit));
+  timeField.addEventListener("change", commitInOrder);
+  timeField.addEventListener("blur", async () => { await commitInOrder(); setTimeout(renderDeferredStatus, 0); });
 
   // --- calendar, drawn inline below the row ---
   const cal = document.createElement("div");
@@ -392,7 +415,7 @@ function waitControlEl(game, waitUntil) {
         paintDateField();
         renderCal();
         cal.hidden = true;
-        await commit();
+        await commitInOrder();
       });
       grid.appendChild(day);
     }
@@ -413,7 +436,7 @@ function waitControlEl(game, waitUntil) {
     clearBtn.className = "g-wait-clear";
     clearBtn.textContent = t("row_clear");
     clearBtn.addEventListener("click", async () => {
-      await setGameWaitUntil(game.slug, null);
+      await write(null);
     });
     wrap.appendChild(clearBtn);
   }
@@ -427,7 +450,7 @@ async function renderGameStatus() {
   const cfg = await browser.storage.local.get([
     "watchList", "autoWatchEnabled", "watchPhase", "watchTabs",
     "invalidSlugs", "campaignProgress", "priorityMode", "emptyUntil",
-    "openCampaigns", "gameWaitUntil", "claimHealth", "claimNotLinked", "claimLinkReminders", "pinnedLive", "idlePinned", "pinnedNoDrops",
+    "openCampaigns", "gameWaitUntil", "claimHealth", "claimNotLinked", "claimLinkReminders", "pinnedLive", "idlePinned", "pinnedNoDrops", "roundState",
   ]);
   const watchList = cfg.watchList || [];
   const openCampaigns = cfg.openCampaigns || null;
@@ -533,6 +556,7 @@ async function renderGameStatus() {
     const isWatching = !!(cfg.autoWatchEnabled && watchTabs[game.slug]);
     const isCooling = (emptyUntil[game.slug] || 0) > Date.now();
     const waitUntil = gameWaitUntil[game.slug] || null;
+    const rs = (cfg.roundState || {})[game.slug] || null; // a new round of a finished entry (0.6.31)
     const isWaiting = waitUntil && waitUntil > Date.now();
     // campaign annotation written by background.js's annotateWatchListFromCampaigns
     const campaign = game.campaign || null;
@@ -555,6 +579,14 @@ async function renderGameStatus() {
       detail = endTxt
         ? t("detail_no_open_drop_end", { date: formatDate(endTxt) })
         : t("detail_no_open_drop");
+    } else if (rs && rs.phase === "no-new" && (rs.retryAt || 0) > Date.now() && !(progress && progress.total > 0)) {
+      // a new round that waited 3 hours (actually watched) and found nothing: waiting, not done
+      badge = badgeEl(t("badge_no_new_campaign"), "warn");
+      detail = t("detail_no_new_campaign", { date: formatDateTime(rs.retryAt), h: 1 }); // a retry watches 1 hour
+    } else if (rs && ((rs.phase === "searching" && !progress) || (rs.scheduledFor && rs.scheduledFor <= Date.now() && progress && (progress.allComplete || progress.expired)))) {
+      // the start date came: the finished campaign is no longer the verdict - never "all claimed" nor its old count
+      badge = badgeEl(t("badge_new_round"), "warn");
+      detail = t("detail_new_round", { h: Math.max(1, Math.round((rs.budgetMs || 3 * 3600000) / 3600000)) }); // 3 h the first time, 1 h on a retry
     } else if (invalid) {
       badge = badgeEl(t("badge_not_found"), "invalid");
       const retryMin = Math.max(0, Math.round(((invalidSlugs[game.slug] || 0) - Date.now()) / 60000));
@@ -746,7 +778,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     changes.watchList || changes.watchTabs || changes.autoWatchEnabled ||
     changes.watchPhase || changes.invalidSlugs || changes.campaignProgress ||
     changes.priorityMode || changes.emptyUntil ||
-    changes.openCampaigns || changes.gameWaitUntil || changes.claimHealth || changes.claimNotLinked || changes.claimLinkReminders || changes.pinnedLive || changes.idlePinned || changes.pinnedNoDrops
+    changes.openCampaigns || changes.gameWaitUntil || changes.claimHealth || changes.claimNotLinked || changes.claimLinkReminders || changes.pinnedLive || changes.idlePinned || changes.pinnedNoDrops || changes.roundState
   ) {
     renderGameStatus();
   }

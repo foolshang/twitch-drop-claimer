@@ -359,7 +359,81 @@
     return out;
   }
 
+  // ---- what real responses carry, STRUCTURE only (0.6.31; read by Export diagnostics, nothing acts on it) ------------------
+  // ViewerDropsDashboard (the /drops/campaigns list): does each campaign carry an id, startAt and status? Counts and key
+  // names only - no name, no value but the status words.
+  function dashboardShape(body) {
+    const list = body && body.data && body.data.currentUser && body.data.currentUser.dropCampaigns;
+    if (!Array.isArray(list)) return null;
+    const keys = new Set();
+    const selfKeys = new Set();
+    const has = { id: 0, name: 0, startAt: 0, endAt: 0, status: 0 };
+    const statuses = {};
+    const perGame = {};
+    let startAtParsable = 0;
+    for (const c of list) {
+      if (!c || typeof c !== "object") continue;
+      for (const k of Object.keys(c)) keys.add(k);
+      if (c.self && typeof c.self === "object") for (const k of Object.keys(c.self)) selfKeys.add(k);
+      for (const k of Object.keys(has)) if (typeof c[k] === "string" && c[k]) has[k]++;
+      if (c.startAt && !Number.isNaN(Date.parse(c.startAt))) startAtParsable++;
+      if (typeof c.status === "string") statuses[c.status.slice(0, 20)] = (statuses[c.status.slice(0, 20)] || 0) + 1;
+      const gid = c.game && c.game.id;
+      if (gid) perGame[gid] = (perGame[gid] || 0) + 1;
+    }
+    return {
+      campaigns: list.length, keys: [...keys].sort(), selfKeys: [...selfKeys].sort(), has, startAtParsable, statuses,
+      gamesWithSeveralCampaigns: Object.values(perGame).filter((n) => n > 1).length,
+    };
+  }
+  // The fields of drops (timeBasedDrops[]): which key names exist, which carry a number about subscriptions, which need
+  // no minutes at all. Public campaign ids only, and only for campaigns that have such a drop. list: campaigns with drops.
+  function dropFieldsOf(list, source) {
+    const dropKeys = new Set();
+    const selfKeys = new Set();
+    const subFieldNames = new Set();
+    const withSub = [];
+    let drops = 0;
+    let zeroMinute = 0;
+    let askingForSubs = 0;
+    for (const c of list) {
+      if (!c || !Array.isArray(c.timeBasedDrops)) continue;
+      const rows = [];
+      let interesting = false;
+      for (const d of c.timeBasedDrops) {
+        if (!d || typeof d !== "object") continue;
+        drops++;
+        for (const k of Object.keys(d)) dropKeys.add(k);
+        if (d.self && typeof d.self === "object") for (const k of Object.keys(d.self)) selfKeys.add(k);
+        const fields = {};
+        for (const [k, v] of Object.entries(d)) if ((typeof v === "number" || typeof v === "boolean") && /sub|min|requir|tier|gift/i.test(k)) fields[k] = v;
+        const subHits = Object.entries(d).filter(([k, v]) => /sub/i.test(k) && ((typeof v === "number" && v > 0) || v === true)).map(([k]) => k);
+        const zero = d.requiredMinutesWatched === 0;
+        if (zero) zeroMinute++;
+        if (subHits.length) { askingForSubs++; subHits.forEach((k) => subFieldNames.add(k)); }
+        if (zero || subHits.length) interesting = true;
+        rows.push({ fields, isClaimed: d.self && typeof d.self.isClaimed === "boolean" ? d.self.isClaimed : null });
+      }
+      if (interesting && c.id && withSub.length < 10) withSub.push({ id: String(c.id), drops: rows });
+    }
+    return {
+      source, drops, dropKeys: [...dropKeys].sort(), selfKeys: [...selfKeys].sort(),
+      zeroMinuteDrops: zeroMinute, dropsAskingForSubs: askingForSubs, subFieldNames: [...subFieldNames].sort(), campaignsWithSubOrZeroMinuteDrops: withSub,
+    };
+  }
+
   const CAMPAIGN_EXTRACTORS = {
+    ViewerDropsDashboard(body) {
+      const shape = dashboardShape(body);
+      return shape ? { kind: "dashboardShape", shape } : null;
+    },
+    // the details of one campaign (opened on /drops/campaigns): its drops, with what each one asks for
+    DropCampaignDetails(body) {
+      const data = body && body.data;
+      const c = data && ((data.user && data.user.dropCampaign) || (data.currentUser && data.currentUser.dropCampaign) || data.dropCampaign);
+      if (!c || !Array.isArray(c.timeBasedDrops)) return null;
+      return { kind: "dropShape", shape: dropFieldsOf([c], "DropCampaignDetails") };
+    },
     Inventory(body) {
       const why = inventoryUnreadableWhy(body);
       if (why) return { kind: "inventoryUnreadable", why }; // the stored snapshot stays as it was
@@ -403,7 +477,7 @@
             claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
           };
         });
-      return { kind: "inventoryCampaigns", campaigns, emptyWhy, earned: earnedSummary(inv), diag: { structure: structureOf(body.data.currentUser.inventory), campaigns: campaignDiag(list) }, shape: inventoryShape(inv, list) };
+      return { kind: "inventoryCampaigns", campaigns, emptyWhy, dropFields: dropFieldsOf(list, "Inventory"), earned: earnedSummary(inv), diag: { structure: structureOf(body.data.currentUser.inventory), campaigns: campaignDiag(list) }, shape: inventoryShape(inv, list) };
     },
   };
 

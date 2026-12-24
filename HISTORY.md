@@ -3393,3 +3393,85 @@ button. Adapted: the bug-report chunk test compares the diagnostics line as a pl
 Signed to the UNLISTED channel on 2026-12-20 (`npm run submit`, no `--listed`) for testing in the user's real Firefox:
 `web-ext-artifacts/33d37586a96d443fa884-0.6.30.xpi`, built from `c884d41` (`BUILD_MARKER` `2026-12-20-r1`); the version is in the local,
 git-ignored `.amo-submitted-versions.json`. Not submitted to the listed channel.
+
+## 0.6.31 - a new round for a finished entry; the shapes of real responses are recorded
+
+**Bug (seen in real use).** Path of Exile 2 was on the list with start date the 17th; its campaign was fully claimed -> done. Another game was
+unfinished, so the extension kept running. The user moved PoE2's start date to the 20th for the next weekly campaign. On the 20th the popup still said
+"all claimed" and the new drop was never tracked. Cause: `campaignProgress` is keyed by the ENTRY, `isGameDone()` never asked which campaign the verdict
+was about, the start-date picker only writes `gameWaitUntil`, and a new campaign only gets an Inventory card once minutes accrue - which never happens
+for an entry that is "done" and therefore never watched. With nothing else on the list the same state ended in `finishAllDone()` and auto-off. The same
+held without any date change: a done (or expired) entry stayed so for ever when a new campaign of its game opened later.
+
+**Fix (option A of the 2026-12-24 report).** Setting a start date on a FINISHED entry (all claimed, or expired) starts a round when the date is
+reached (at once for a date in the past):
+- The campaign ids of the finished verdict are RETIRED for that entry (`retiredCampaignIds[slug]`, at most 60) and the verdict is dropped. Retired
+  ids are ignored before anything is judged: the cards (`roundCardIsRetired`), the Inventory GQL's expected ids (the "covered" rule), and so the replay of
+  `lastInventoryCards` and `earnedDropRewards` / GQL `isClaimed` of a retired id can never mark the entry done again. Only an entry that is really finished
+  retires anything: partly claimed (Pet claimed, Portal not) or merely listed in earnedDropRewards is not a verdict.
+- The round is `roundState[slug]`: `scheduledFor` (the date, set while the entry was finished - also when it finished WHILE waiting; clearing the date before it
+  is reached cancels it and the finished state stands), `phase` (`searching` -> `found` when a card or a non-retired ACTIVE campaign of the entry shows up;
+  `no-new` when it gave up), `watchedMs`, `retiredNames`, `namesUnknown`, `fp`. A partly done entry keeps its progress when its date changes.
+- A finished record with no campaign id keeps a fingerprint (reward names, tier count, end date): its old card is ignored only while it is COMPLETE, so a new
+  campaign with the same rewards that is not complete yet is taken for what it is.
+- Same-named rewards: the Claimed section minus the copies that belong to retired campaigns is what confirms a card (a full bar needs a copy beyond
+  them), and the 30-minute "inferred done" is held back while the names collide until the campaign itself has ended. When a retired campaign's names are
+  not known the Claimed section is not used for that entry at all; only id-tied evidence (GQL `isClaimed`, earnedDropRewards) can finish it.
+- No new campaign: the time actually WATCHED is counted (the scheduler's own one-minute passes; a gap over 5 minutes - PC off / asleep - counts for nothing;
+  not for an offline pinned channel). After 3 hours watched without a new campaign the entry stops being watched and shows "no new campaign found";
+  it looks again every 6 hours (counted from the start of the previous attempt), each retry watching 1 hour. This is WAITING: it counts as waiting for
+  `finishAllDone` / auto-off, never as done.
+- Popup: "waiting for the new campaign" (never "all claimed" nor the old count, also in the moment between the date and the scheduler pass) and "no new
+  campaign found" with the retry time; 4 new strings in all 9 languages.
+- A slug rename moves the round and the retired ids with the entry; removing the entry cleans them up; a browser restart keeps them. Pinned @channel
+  entries use the same code (tested).
+
+**Recorded for the next step (nothing acts on it).** inject.js sends the STRUCTURE of ViewerDropsDashboard (how many campaigns carry an id / startAt / status,
+key names, status words, games with several campaigns) and of drops (`timeBasedDrops[]` key names, numeric fields about subscriptions or minutes,
+drops that need no minutes or ask for subscriptions, with the public campaign id) from the Inventory and `DropCampaignDetails` responses. The background keeps
+them in `diagFacts` and "Export diagnostics" shows them as `dashboardResponse` and `dropFields`. No token, user id or name. Option B (a new ACTIVE campaign id
+reopens a finished entry on its own) waits for this data.
+
+**Review round (same version, `BUILD_MARKER` -> `2026-12-24-r2`).** Three problems reproduced with probes, each with a failing test first:
+1. A start date set while the extension was OFF (auto-off, or `autoWatchEnabled` off) left the old verdict: the scheduler returns before `roundPrelude`
+   when off and `handleStartDateChanges` skipped future dates. Rounds are now scheduled, moved, cancelled and (past date) started in
+   `handleStartDateChanges` itself, on or off; the first scheduler pass after the switch is turned on starts a round whose date has passed. The popup says
+   "waiting for the new campaign" once the date has passed, even while off.
+2. A subscription-only reward made an entry "done": no GQL record, earnedDropRewards holding only the Pet, one bar at 40% -> 1/1. earnedDropRewards is now used
+   only for a campaign whose reward count is KNOWN and equals the tier count, for cards and for "card gone"; the count is remembered in the progress record
+   (`campaignBenefits`) while the GQL record is there; a card never counts more claimed tiers than it has full bars. Unknown = the other layers decide.
+   The sub-only tier handling itself waits for the field names Export diagnostics will show.
+3. `annotateWatchListFromCampaigns` changed an entry's slug without moving its state. `moveSlugState` moves start date, progress, round, retired ids,
+   blocked channels, slot / no-drops records with it in the same write as the list; the old watch tab is closed and its transient records dropped (the next pass
+   opens one tab under the new slug); the old slug's "invalid" / "no live channel" cooldowns are dropped. If the new slug already has state, ITS state wins,
+   retired ids and retired reward names are united. (`applyResolvedSlug` is unchanged: there the old slug's value still replaces the new one's.)
+4. Retry length: the first search 3 hours watched, each retry 1 hour watched, every 6 hours; the two popup texts carry the number of hours (9 languages).
+
+**Review round 3 (same version, `BUILD_MARKER` -> `2026-12-25-r3`).** A regression of round 2: after `annotateWatchListFromCampaigns` (or `applyResolvedSlug`) renamed
+a slug, the moved `gameWaitUntil` produced an onChanged event that `handleStartDateChanges` took for a newly set past date: a finished entry (past date, no round)
+lost its progress, retired its campaign and opened a tab. `suppressWatchListReaction` cannot prevent it: Firefox 66+ resolves `storage.local.set()` before
+`onChanged` runs (Bugzilla 1554088, intended), so the flag is already false when the event arrives. Fix: only the USER's edit counts. `popup.js` writes the date and a
+`startDateEdit` record (slug, input, value, nonce) in one storage write; `handleStartDateEdit` reacts to that record only and never to a change of `gameWaitUntil`
+itself, so it does not depend on any flag or on event timing, and works with the extension off. If the entry was renamed between the popup drawing it and the
+edit arriving, it is found by its name and the date moved to its current slug (no user change is lost). The `gameWaitUntil` branch of the listener now only re-runs
+the scheduler. Other uses of `suppressWatchListReaction` audited: a late event of the watchList write only repeats work (prune, scheduler pass, a second
+annotate that finds nothing to change) - except that the prune used the list in the EVENT; it now uses the list stored now (a late older event could delete the state
+of an entry added since). The test harness can deliver onChanged after `set()` resolved (`events: "after"`, `deliverEvents()`). `shared.js` is CRLF again.
+
+**Review round 4 (same version, `BUILD_MARKER` -> `2026-12-25-r4`).** The edit record of round 3 made every commit of the time field an edit (its nonce): focus + blur on
+a finished entry with a past date wrote the same timestamp again and started a false round. Now an edit is written only when the value really changed:
+`setGameWaitUntil` compares the new value (0 = cleared) with the value stored NOW for the slug and writes nothing if equal (no storage write at all); a popup drawn
+before a rename (its slug is no longer in the list) compares with the value it was DRAWN with, which is also sent as `was`; `handleStartDateEdit` ignores such an
+edit when the renamed entry already has that date, but still removes a leftover key under the old slug. Commits of one control run one after the other, so change +
+blur is ONE edit. Not edits: focus + blur, the same time typed in another format ("8:46", "0846", "8:46 am"), opening / closing the calendar, picking the day that
+is already selected. Tests drive the real popup.js controls with DOM events. `shared.js` kept CRLF.
+
+**Known limits.** An "inferred" done counts as finished and is retired. A complete id-less new card with exactly the old names, tier count and end date is taken
+for the old one. Retired names of an EXPIRED campaign are bounded by what the Claimed section listed at that moment (never too few). Claim notices of a retired
+campaign are attributed by game only.
+
+**Tests.** `new-campaign-after-date-change.test.js` (24 cases; 11 fail on 0.6.30, the twelfth - Pet claimed / Portal not -> not retired - is a guard):
+the reported scenario, 3a-3d (old card still on the page, old campaign ACTIVE in the GQL, same-named rewards, late GQL replay), earnedDropRewards of a retired
+campaign, finished while waiting, no campaign id, date rules (partly done, cleared, moved, past, expired), the 3 hours WATCHED (a 10-hour gap with the PC off
+does not count; no all-done / auto-off; retry after 6 hours), the popup in 9 languages, rename / removal / restart / pinned, and the recorded shapes. The test
+harness can now fire the real `storage.onChanged` listener (`storageChanged`). `BUILD_MARKER` -> `2026-12-24-r1`, `manifest.json` -> 0.6.31.

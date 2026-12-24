@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-12-20-r1";
+const BUILD_MARKER = "2026-12-25-r4";
 
 const ALIASES = {
   // Path of Exile
@@ -393,6 +393,95 @@ function claimedConfirmsEntry(progress, claimedMap) {
   return { confirmed: missing.length === 0, missing };
 }
 
+// ---- a new round of a finished entry (0.6.31) ----------------------------------------------------------------
+// campaignProgress is keyed by the entry, not by the campaign: "done" used to be forever, even after the user moved the
+// start date for a NEXT campaign of the same game (weekly drops) or a new campaign opened later. Setting a start date on a
+// finished entry now starts a round: the ids of the finished campaigns are RETIRED for that entry (retiredCampaignIds[slug])
+// and ignored everywhere before judging (cards, the Inventory GQL's expected ids, the replay of the last scan); only a
+// campaign outside that set can make the entry done again. The state of the round is roundState[slug]:
+//   { scheduledFor,   the start date a round will begin at (the entry was finished when it was set), or null
+//     phase,          null | "searching" (watching for the new campaign to show up) | "no-new" (gave up for a while) | "found"
+//     startedAt, watchedMs, lastCountAt, retryAt,   the time actually WATCHED while searching (never wall-clock)
+//     retiredNames,   { reward name: how many CLAIMED copies belong to retired campaigns } - subtracted from the Claimed section
+//     namesUnknown,   a retired campaign's claimed names could not be told: the Claimed section never confirms this entry
+//     fp }            fingerprint of a finished record that had no campaign id (see roundCardIsRetired)
+const ROUND_WATCH_BUDGET_MS = 3 * 60 * 60 * 1000; // watched this long with no new campaign -> pause
+const ROUND_RETRY_MS = 6 * 60 * 60 * 1000;        // ...and look again every this long (counted from the start of the previous attempt)
+const ROUND_RETRY_WATCH_MS = 60 * 60 * 1000;      // a retry only watches this long (the first search: ROUND_WATCH_BUDGET_MS)
+const ROUND_COUNT_GAP_MAX_MS = 5 * 60 * 1000;     // a gap between two scheduler runs longer than this (PC asleep / off) is not watching
+const RETIRED_IDS_MAX = 60;
+
+const entryFinished = (p) => !!(p && (p.allComplete || p.expired));
+
+// What a finished record retires. Campaign ids: every campaign of the record - those that were complete, and the ones
+// that already ended (they cannot be earned any more, and would mark the entry expired again). A campaign that is only
+// partly claimed and still running never gets here: the entry is not finished then. Names: the rewards of the record
+// that are in the Claimed section (complete: all of its tiers; expired: at most as many as the section lists now).
+// claimedMap: the Claimed section as Map(name -> count) or null.
+function roundRetirement(p, claimedMap) {
+  const ids = [...new Set(((p && p.campaignIds) || []).filter(Boolean))];
+  const tierNames = Array.isArray(p && p.tierNames) ? p.tierNames : [];
+  const names = {};
+  let namesUnknown = !!(p && p.unnamedTiers > 0) || (tierNames.length === 0 && !!(p && p.total > 0));
+  const need = new Map();
+  for (const n of tierNames) need.set(n, (need.get(n) || 0) + 1);
+  for (const [name, n] of need) {
+    if (p.allComplete) names[name] = n;
+    else if (claimedMap) { const have = Math.min(n, claimedMap.get(name) || 0); if (have > 0) names[name] = have; }
+    else namesUnknown = true;
+  }
+  const fp = ids.length === 0 ? { names: [...tierNames].sort(), total: (p && p.total) || 0, expiresAt: typeof (p && p.expiresAt) === "number" ? p.expiresAt : null } : null;
+  return { ids, names, namesUnknown, fp };
+}
+
+const cardAllTiersFull = (c) => !!c && Array.isArray(c.tiers) && c.tiers.length > 0 && c.tiers.every((t) => t && t.full === true);
+
+function cardMatchesFingerprint(c, fp) {
+  if (!c || !fp || c.total !== fp.total) return false;
+  const names = (c.tiers || []).map((t) => t && t.name).filter(Boolean).sort();
+  if (names.length !== fp.names.length || names.some((n, i) => n !== fp.names[i])) return false;
+  return (typeof c.expiresAt === "number" ? c.expiresAt : null) === fp.expiresAt;
+}
+
+// Is this card one of a campaign the entry finished in an earlier round? By id when it has one; a finished record that
+// had no id is recognised by its fingerprint (reward names, tier count, end date) - but only while the card is COMPLETE,
+// so a new campaign with the same rewards that is not complete yet is never taken for the old one.
+function roundCardIsRetired(card, retiredSet, rs) {
+  if (card && card.campaignId && retiredSet && retiredSet.has(card.campaignId)) return true;
+  return !!(rs && rs.fp && cardMatchesFingerprint(card, rs.fp) && cardAllTiersFull(card));
+}
+
+// The Claimed section without the copies that belong to retired campaigns (a same-named reward of an older campaign
+// is not evidence for the new one). null = "cannot say" (section unreadable, or a retired campaign's names unknown).
+function roundClaimedMap(claimedMap, rs) {
+  if (!claimedMap) return null;
+  if (!rs) return claimedMap;
+  if (rs.namesUnknown) return null;
+  const ret = rs.retiredNames || {};
+  if (Object.keys(ret).length === 0) return claimedMap;
+  const out = new Map(claimedMap);
+  for (const [n, c] of Object.entries(ret)) out.set(n, Math.max(0, (out.get(n) || 0) - c));
+  return out;
+}
+
+// A card's claimed count when the entry has retired campaigns: a tier counts only if its bar is full AND its reward name
+// is in the Claimed section beyond the retired copies. (Same as content.js's count when no name collides.)
+function roundRecountCard(card, claimedMap, rs) {
+  if (!rs || !(rs.namesUnknown || Object.keys(rs.retiredNames || {}).length > 0)) return card;
+  if (!card || !Array.isArray(card.tiers) || card.tiers.length === 0) return card;
+  const left = new Map(roundClaimedMap(claimedMap, rs) || []);
+  let claimed = 0;
+  const tiers = card.tiers.map((t) => {
+    const ok = !!(t && t.full && t.name && (left.get(t.name) || 0) > 0);
+    if (ok) { left.set(t.name, left.get(t.name) - 1); claimed++; }
+    return { ...t, claimed: ok };
+  });
+  return { ...card, claimed, tiers };
+}
+
+// do the names of this entry's current campaign collide with the retired ones (or are the retired ones unknown)?
+const roundNamesCollide = (rs, tierNames) => !!rs && (!!rs.namesUnknown || (tierNames || []).some((n) => ((rs.retiredNames || {})[n] || 0) > 0));
+
 // ---- earnedDropRewards (0.6.29) ------------------------------------------------------------
 // The Inventory GQL's earnedDropRewards lists every reward the user has earned with its campaign id and a
 // status (real capture 2026-12-19: 164 items of 62 campaigns, all CLAIMED, newest first). inject.js sends a
@@ -416,10 +505,14 @@ function earnedCampaignCount(earned, id, ctx = {}) {
 // can only raise the count (claimed is forever).
 function earnedClaimedForCard(card, meta, earned, ctx = {}) {
   if (!card || !card.campaignId || !(card.total > 0)) return null;
-  if (meta && meta.benefits > 0 && meta.benefits !== card.total) return null;
+  // 0.6.31: only with a KNOWN reward count that equals the tier count. A reward no tier shows (a subscription-only one)
+  // is in earnedDropRewards too: its claim would be read as a watch reward's. Unknown = the other layers decide.
+  if (!(meta && meta.benefits > 0 && meta.benefits === card.total)) return null;
   const n = earnedCampaignCount(earned, card.campaignId, ctx);
   if (n == null) return null;
-  const capped = Math.min(card.total, n);
+  // a tier whose bar is below 100% is not claimed, whatever the list says: the count never exceeds the full bars
+  const full = Array.isArray(card.tiers) && card.tiers.length > 0 ? card.tiers.filter((t) => t && t.full === true).length : card.total;
+  const capped = Math.min(card.total, full, n);
   return ctx.fresh ? capped : Math.max(card.claimed || 0, capped);
 }
 
@@ -429,6 +522,10 @@ function earnedConfirmsEntry(progress, earned, ctx = {}) {
   const totals = progress && progress.campaignTotals;
   const ids = totals ? Object.keys(totals) : [];
   if (ids.length === 0) return { confirmed: false, counts: {} };
+  // 0.6.31: the reward count of every campaign must be known (remembered from the GQL record while it was there) and
+  // equal its tier count; otherwise a reward without a tier (subscription-only) would be counted as a watch reward
+  const known = (progress && progress.campaignBenefits) || {};
+  if (ids.some((id) => known[id] !== totals[id])) return { confirmed: false, counts: {}, benefitsUnknown: true };
   const counts = {};
   for (const id of ids) counts[id] = earnedCampaignCount(earned, id, { verified: false }); // absent = unknown here, never "0 so not done"
   return { confirmed: ids.every((id) => counts[id] != null && counts[id] >= totals[id]), counts };
@@ -473,6 +570,10 @@ function buildDiagnostics(d) {
     inventory: d.inventoryDiag ? { snapshotAt: iso(d.inventoryDiag.at), structure: d.inventoryDiag.structure || null } : null,
     campaignsOwnedByWatchList: campaigns,
     earnedDropRewards: earned,
+    // what real responses carried, structure only (0.6.31): ViewerDropsDashboard (does it have each campaign's id / startAt /
+    // status?) and the fields of drops, in particular those that ask for subscriptions - to decide what can be built on them
+    dashboardResponse: f.dashboard || null,
+    dropFields: f.dropFields || null,
     answers: {
       isClaimedEverTrue: !!f.isClaimedTrueAt,
       isClaimedFirstTrueAt: iso(f.isClaimedTrueAt),

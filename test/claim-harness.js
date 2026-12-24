@@ -38,9 +38,13 @@ function makeClock(start = 1_000_000_000_000) {
 }
 
 // ---- the one real background.js ---------------------------------------------
-async function makeBackground({ clock, session = {}, local = {} }) {
+// events: "after" makes storage.local.set() behave as Firefox 66+ does (Bugzilla 1554088): set() resolves FIRST and the
+// onChanged event is delivered later, when the test calls deliverEvents() (in the order the writes were made). Default
+// (no automatic events): the test fires the listener itself with storageChanged().
+async function makeBackground({ clock, session = {}, local = {}, events = null }) {
   const localData = { enabled: false, ...local }; // enabled:false -> boot does no scheduling of its own
-  const store = (data) => ({
+  const queued = [];
+  const store = (data, area) => ({
     get: (keys) => {
       if (keys == null) return Promise.resolve({ ...data });
       if (typeof keys === "string") return Promise.resolve({ [keys]: data[keys] });
@@ -48,16 +52,29 @@ async function makeBackground({ clock, session = {}, local = {} }) {
       for (const k of keys) out[k] = data[k];
       return Promise.resolve(out);
     },
-    set: (o) => { Object.assign(data, o); return Promise.resolve(); },
+    set: (o) => {
+      if (events === "after" && area === "local") {
+        const changes = {};
+        for (const k of Object.keys(o)) {
+          const oldValue = data[k] === undefined ? undefined : JSON.parse(JSON.stringify(data[k]));
+          const newValue = o[k] === undefined ? undefined : JSON.parse(JSON.stringify(o[k]));
+          if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) changes[k] = { oldValue, newValue };
+        }
+        if (Object.keys(changes).length) queued.push(changes);
+      }
+      Object.assign(data, o);
+      return Promise.resolve();
+    },
   });
   const listeners = [];
+  const changeListeners = []; // browser.storage.onChanged: the test fires the real listener with a change set (storageChanged)
   const sandbox = {
     console: { log: () => {}, error: () => {}, warn: () => {} },
     Date: clock.FakeDate,
     setTimeout, clearTimeout, setInterval, clearInterval, // background's own timers: real ones, none matter here
     TextEncoder, URL: globalThis.URL, Blob: globalThis.Blob,
     browser: {
-      storage: { local: store(localData), session: store(session), onChanged: { addListener: () => {} } },
+      storage: { local: store(localData, "local"), session: store(session, "session"), onChanged: { addListener: (fn) => changeListeners.push(fn) } },
       runtime: { onMessage: { addListener: (fn) => listeners.push(fn) }, getManifest: () => ({ version: "0.0.0-test" }) },
       windows: { get: () => Promise.reject(new Error("none")), getAll: () => Promise.resolve([]), create: () => Promise.reject(new Error("none")), remove: () => Promise.resolve() },
       tabs: { query: () => Promise.resolve([]), get: () => Promise.reject(new Error("none")), create: () => Promise.resolve({ id: 1 }), update: () => Promise.resolve(), remove: () => Promise.resolve(), reload: () => {} },
@@ -75,6 +92,10 @@ async function makeBackground({ clock, session = {}, local = {} }) {
   return {
     local: localData, session, ctx,
     send: (msg, tabId = 1) => Promise.resolve(listeners[0](msg, { tab: { id: tabId } })),
+    storageChanged: (changes) => Promise.all(changeListeners.map((fn) => fn(changes, "local"))),
+    pendingEvents: () => queued.length,
+    // deliver the queued onChanged events now, in order, each one after the write that made it has long resolved
+    deliverEvents: async () => { while (queued.length) await Promise.all(changeListeners.map((fn) => fn(queued.shift(), "local"))); },
     logLines: () => vm.runInContext("debugLogBuffer.slice()", ctx),
     entry: (key) => { const e = vm.runInContext(`claimBackoff && claimBackoff.get(${JSON.stringify(key)})`, ctx); return e ? { ...e } : e; },
   };

@@ -270,6 +270,19 @@ function diagFactsUpdate(fn) {
 }
 const noteDiagClaim = () => diagFactsUpdate((f) => { f.claimsObserved = (f.claimsObserved || 0) + 1; f.lastClaimAt = Date.now(); });
 const noteDiagIdCheck = (idCheck) => diagFactsUpdate((f) => { if (f.idCheck === idCheck) return false; f.idCheck = idCheck; f.idCheckAt = Date.now(); });
+// what a real response carried, structure only: kept in diagFacts (written only when it changed), exported by buildDiagnostics
+const noteDiagShape = (field, shape, sub) => diagFactsUpdate((f) => {
+  const same = (a, b) => JSON.stringify({ ...a, at: 0 }) === JSON.stringify({ ...b, at: 0 });
+  const next = { ...shape, at: Date.now() };
+  if (sub) {
+    const cur = (f[field] && typeof f[field] === "object") ? f[field] : {};
+    if (cur[sub] && same(cur[sub], next)) return false;
+    f[field] = { ...cur, [sub]: next };
+  } else {
+    if (f[field] && same(f[field], next)) return false;
+    f[field] = next;
+  }
+}).catch(() => {});
 const noteDiagInventory = (campaigns) => diagFactsUpdate((f) => {
   const anyTrue = campaigns.some((c) => c && c.tiersClaimed > 0);
   if (f.lastClaimAt) { if (anyTrue) f.trueAfterClaim = true; else f.readsAfterClaimNoTrue = (f.readsAfterClaimNoTrue || 0) + 1; f.readsAfterClaim = (f.readsAfterClaim || 0) + 1; }
@@ -295,7 +308,7 @@ const STATE_DUMP_HEADER = "=== state dump ===";
 const STATE_DUMP_MAX_CLAIMED = 200;
 async function stateDumpLines() {
   try {
-    const cfg = await browser.storage.local.get(["watchList", "campaignProgress", "inventoryCampaigns", "earnedRewards"]);
+    const cfg = await browser.storage.local.get(["watchList", "campaignProgress", "inventoryCampaigns", "earnedRewards", "roundState", "retiredCampaignIds", "gameWaitUntil"]);
     const iso = (t) => (typeof t === "number" ? new Date(t).toISOString() : t == null ? null : t);
     const lines = [STATE_DUMP_HEADER];
     const progress = cfg.campaignProgress || {};
@@ -308,6 +321,11 @@ async function stateDumpLines() {
         if (p[k] !== undefined) out[k] = /At$|Since$/.test(k) ? iso(p[k]) : p[k];
       }
       lines.push(`campaignProgress[${g.slug}]: ${JSON.stringify(out)}`);
+    }
+    for (const g of cfg.watchList || []) {
+      const r = (cfg.roundState || {})[g.slug];
+      const ret = (cfg.retiredCampaignIds || {})[g.slug];
+      if (r || (ret && ret.length)) lines.push(`round[${g.slug}]: ${JSON.stringify({ ...r, scheduledFor: iso(r && r.scheduledFor), startedAt: iso(r && r.startedAt), retryAt: iso(r && r.retryAt), lastCountAt: undefined, watchedMin: r && r.watchedMs != null ? Math.round(r.watchedMs / 60000) : undefined, watchedMs: undefined, startDate: iso((cfg.gameWaitUntil || {})[g.slug]), retiredCampaignIds: ret || [] })}`);
     }
     const inv = cfg.inventoryCampaigns;
     if (!inv || !inv.byId) lines.push("inventoryCampaigns: (no Inventory GQL read yet)");
@@ -1313,9 +1331,13 @@ async function annotateWatchListFromCampaigns() {
     });
 
     if (listChanged) {
+      // an entry that resolved to another slug takes ALL its per-slug state along (0.6.31), in the same write as the list
+      const moves = [];
+      list.forEach((g, i) => { if (g.slug !== next[i].slug) moves.push([g.slug, next[i].slug]); });
+      const moved = moves.length ? await moveSlugState(moves) : {};
       suppressWatchListReaction = true;
       try {
-        await browser.storage.local.set({ watchList: next });
+        await browser.storage.local.set({ watchList: next, ...moved });
       } finally {
         suppressWatchListReaction = false;
       }
@@ -1348,6 +1370,155 @@ function isGameDone(slug, campaignProgress) {
   const p = campaignProgress && campaignProgress[slug];
   if (!p) return false;
   return !!(p.allComplete || p.expired);
+}
+
+// ============================================================================
+// a new round of a finished entry (0.6.31) - see shared.js ("a new round of a finished entry")
+// ============================================================================
+// An entry whose round gave up (no new campaign after ROUND_WATCH_BUDGET_MS of actual watching) is WAITING - not done:
+// it is not watched until retryAt, and it never counts toward finishAllDone / auto-off.
+const roundParked = (rounds, slug, now) => { const r = rounds && rounds[slug]; return !!(r && r.phase === "no-new" && (r.retryAt || 0) > now); };
+
+const claimedMapNow = () => (lastInventoryCards && Array.isArray(lastInventoryCards.claimed) ? new Map(lastInventoryCards.claimed) : null);
+
+// Start the round of a FINISHED entry now: retire what it finished, forget the verdict. maps: { progress, rounds, retired }
+// (plain copies, mutated). The caller persists them.
+function startRound(maps, slug, now, why) {
+  const p = maps.progress[slug];
+  if (!entryFinished(p)) return false;
+  const ret = roundRetirement(p, claimedMapNow());
+  const prev = maps.rounds[slug] || {};
+  const names = { ...(prev.retiredNames || {}) };
+  for (const [n, c] of Object.entries(ret.names)) names[n] = (names[n] || 0) + c;
+  maps.retired[slug] = [...new Set([...(maps.retired[slug] || []), ...ret.ids])].slice(-RETIRED_IDS_MAX);
+  maps.rounds[slug] = {
+    ...prev, scheduledFor: null, phase: "searching", startedAt: now, watchedMs: 0, lastCountAt: now, retryAt: null,
+    attempt: 0, budgetMs: ROUND_WATCH_BUDGET_MS, attemptStartedAt: now,
+    retiredNames: names, namesUnknown: !!(prev.namesUnknown || ret.namesUnknown), fp: ret.fp,
+  };
+  delete maps.progress[slug];
+  log(slug, `new round (${why}): retired ${ret.ids.length} finished campaign id(s)${ret.fp ? " - the record had no campaign id, so its card is recognised by its reward names / tier count / end date while it is complete" : ""}${ret.namesUnknown ? " - its reward names are not all known, so the Claimed section can no longer confirm this entry" : ""}; the old verdict (${p.allComplete ? "all claimed" : "expired"}) is dropped and the entry is watched again`);
+  return true;
+}
+
+// Runs at the start of every scheduler pass (inside serialized): schedules / cancels / starts rounds, finds out whether
+// the new campaign has shown up, counts the time actually watched and parks an entry that waited long enough in vain.
+async function roundPrelude(cfg, list, now) {
+  const maps = { progress: { ...(cfg.campaignProgress || {}) }, rounds: { ...(cfg.roundState || {}) }, retired: { ...(cfg.retiredCampaignIds || {}) } };
+  const wait = cfg.gameWaitUntil || {};
+  const watchTabs = cfg.watchTabs || {};
+  const ctx = { metaById: (cfg.inventoryCampaigns && cfg.inventoryCampaigns.byId) || {}, gameSlugMap: cfg.gameSlugMap || {}, activeSlugs: new Set() };
+  let changed = false;
+  for (const g of list) {
+    const slug = g.slug;
+    const w = wait[slug] || 0;
+    let r = maps.rounds[slug] ? { ...maps.rounds[slug] } : null;
+    const p = maps.progress[slug];
+    if (r && r.scheduledFor) {
+      if (!entryFinished(p)) { // a card of something new showed up before the date: nothing finished to retire
+        maps.rounds[slug] = { ...r, scheduledFor: null }; changed = true;
+      } else if (!w) { // the date was cleared before it was reached: no round, the finished state stands
+        maps.rounds[slug] = { ...r, scheduledFor: null }; changed = true;
+        log(slug, "start date cleared before it was reached - no new round, the entry stays finished");
+      } else if (w !== r.scheduledFor && w > now) {
+        maps.rounds[slug] = { ...r, scheduledFor: w }; changed = true;
+      } else if (w <= now) { // the date is reached (or was moved into the past)
+        changed = startRound(maps, slug, now, "start date reached") || changed;
+      }
+    } else if (w > now && entryFinished(p)) {
+      maps.rounds[slug] = { ...(r || {}), retiredNames: (r && r.retiredNames) || {}, scheduledFor: w }; changed = true;
+      log(slug, `finished and a start date was set (${new Date(w).toISOString()}) - a new round starts then; until then nothing changes`);
+    }
+    r = maps.rounds[slug] ? { ...maps.rounds[slug] } : null;
+    if (r && (r.phase === "searching" || r.phase === "no-new")) {
+      const retiredSet = new Set(maps.retired[slug] || []);
+      const ids = entryExpectedCampaignIds(g, ctx).filter((id) => !retiredSet.has(id));
+      if (maps.progress[slug] || ids.length > 0) { // the new campaign is there (a card, or in the Inventory GQL's list)
+        maps.rounds[slug] = { ...r, phase: "found", fp: null, foundAt: now }; changed = true;
+        log(slug, "new round: the new campaign showed up" + (ids.length ? ` (${ids.join(", ")})` : " (its card)"));
+      } else if (r.phase === "no-new") {
+        if ((r.retryAt || 0) <= now) {
+          maps.rounds[slug] = { ...r, phase: "searching", watchedMs: 0, lastCountAt: now, retryAt: null, attempt: (r.attempt || 0) + 1, budgetMs: ROUND_RETRY_WATCH_MS, attemptStartedAt: now };
+          changed = true;
+          log(slug, `new round: looking for the new campaign again (retry ${(r.attempt || 0) + 1}: ${Math.round(ROUND_RETRY_WATCH_MS / 60000)} min of watching)`);
+        }
+      } else {
+        // time actually watched: only a gap the scheduler itself bridged counts (a PC that was off / asleep does not)
+        const since = r.lastCountAt || now;
+        const gap = now - since;
+        const watching = watchTabs[slug] != null && !(cfg.idlePinned || {})[slug] && !(cfg.pinnedNoDrops || {})[slug] && !(w > now);
+        const watchedMs = (r.watchedMs || 0) + (watching && gap > 0 && gap <= ROUND_COUNT_GAP_MAX_MS ? gap : 0);
+        if (watchedMs >= (r.budgetMs || ROUND_WATCH_BUDGET_MS)) {
+          // the first pause: 6 h from now; after a retry: 6 h after that retry STARTED (a retry every 6 hours)
+          const retryAt = (r.attempt || 0) === 0 ? now + ROUND_RETRY_MS : Math.max(now, (r.attemptStartedAt || now) + ROUND_RETRY_MS);
+          maps.rounds[slug] = { ...r, watchedMs, lastCountAt: now, phase: "no-new", retryAt }; changed = true;
+          log(slug, `new round: watched ${Math.round(watchedMs / 60000)} min and no new campaign showed up - not watching it now (it is waiting, not done), looking again ${new Date(retryAt).toISOString()} for ${Math.round(ROUND_RETRY_WATCH_MS / 60000)} min of watching`);
+        } else if (gap !== 0 || watchedMs !== (r.watchedMs || 0)) {
+          maps.rounds[slug] = { ...r, watchedMs, lastCountAt: now }; changed = true;
+        }
+      }
+    }
+  }
+  if (changed) await browser.storage.local.set({ campaignProgress: maps.progress, roundState: maps.rounds, retiredCampaignIds: maps.retired });
+  return maps;
+}
+
+// The USER edited an entry's start date (popup.js writes startDateEdit together with the date; nothing else ever writes it).
+// Rounds are scheduled, moved, cancelled and (for a date already past) started HERE, whether or not the extension is on: the
+// scheduler (and with it roundPrelude) does not run while it is off, and auto-off switches it off exactly when everything is
+// done - the usual moment to set the next date. The scheduler pass after the switch is turned on starts a scheduled round
+// whose date has passed (roundPrelude).
+// Only this edit record counts, never a change of gameWaitUntil itself: the extension rewrites that map too (a renamed slug
+// moves its date), and with Firefox 66+ the onChanged event of such a write can arrive after set() resolved - after any
+// flag we could have raised around it - and would look like a newly set date.
+async function handleStartDateEdit(edit) {
+  if (!edit || typeof edit !== "object") return;
+  await serialized(async () => {
+    const cfg = await browser.storage.local.get(["watchList", "gameWaitUntil", "campaignProgress", "roundState", "retiredCampaignIds"]);
+    const list = cfg.watchList || [];
+    // the entry the edit was made on: by its slug, or - if it was renamed since the popup drew it - by its name
+    const entry = list.find((g) => g.slug === edit.slug) || (edit.input ? list.find((g) => g.input === edit.input) : null);
+    if (!entry) return;
+    const slug = entry.slug;
+    const w = Number(edit.ts) || 0;
+    const maps = { progress: { ...(cfg.campaignProgress || {}) }, rounds: { ...(cfg.roundState || {}) }, retired: { ...(cfg.retiredCampaignIds || {}) } };
+    const gameWaitUntil = { ...(cfg.gameWaitUntil || {}) };
+    let dateMoved = false;
+    if (edit.slug !== slug && !list.some((g) => g.slug === edit.slug)) { // a stale slug: the date belongs to the renamed entry
+      if (edit.slug in gameWaitUntil) { delete gameWaitUntil[edit.slug]; dateMoved = true; } // a leftover key goes either way
+      const stored = gameWaitUntil[slug] || 0;
+      // the popup was drawn before the rename and shows the value the entry has now: not a change (popup.js already writes
+      // no edit then; this is the same check where the rename is known)
+      if (w === stored && (Number(edit.was) || 0) === w) {
+        if (dateMoved) await browser.storage.local.set({ gameWaitUntil });
+        return;
+      }
+      if (w) gameWaitUntil[slug] = w; else delete gameWaitUntil[slug];
+      dateMoved = true;
+    }
+    const now = Date.now();
+    const p = maps.progress[slug];
+    const r = maps.rounds[slug];
+    let changed = false;
+    if (!entryFinished(p)) { // nothing finished: no round to schedule; a scheduled one has nothing to retire any more
+      if (r && r.scheduledFor) { maps.rounds[slug] = { ...r, scheduledFor: null }; changed = true; }
+    } else if (!w) { // cleared before it was reached: the finished state stands
+      if (r && r.scheduledFor) {
+        maps.rounds[slug] = { ...r, scheduledFor: null }; changed = true;
+        log(slug, "start date cleared before it was reached - no new round, the entry stays finished");
+      }
+    } else if (w > now) { // a future date (new or moved): the round starts when it is reached
+      if (!r || r.scheduledFor !== w) {
+        maps.rounds[slug] = { ...(r || {}), retiredNames: (r && r.retiredNames) || {}, scheduledFor: w }; changed = true;
+        log(slug, `finished and a start date was set (${new Date(w).toISOString()}) - a new round starts then; until then nothing changes`);
+      }
+    } else { // a date already past
+      changed = startRound(maps, slug, now, "a past start date was set") || changed;
+    }
+    if (changed || dateMoved) {
+      await browser.storage.local.set({ ...(dateMoved ? { gameWaitUntil } : {}), campaignProgress: maps.progress, roundState: maps.rounds, retiredCampaignIds: maps.retired });
+    }
+  });
 }
 
 // A game whose slug Twitch did not know is blocked for a while (invalidSlugs: slug -> retry-after
@@ -1472,6 +1643,7 @@ async function autoWatchTick() {
     "enabled", "autoWatchEnabled", "watchList", "invalidSlugs", "campaignProgress",
     "watchTabs", "tabQuota", "priorityMode", "emptyUntil", "watchMeta", "dropSignals",
     "gameWaitUntil", "openCampaigns", "pinnedLive", "idlePinned", "slotChangeAt", "inventoryCampaigns", "blockedChannels",
+    "roundState", "retiredCampaignIds", "pinnedNoDrops", "gameSlugMap",
   ]);
   if (cfg.enabled === false || !cfg.autoWatchEnabled) return;
 
@@ -1497,7 +1669,9 @@ async function autoWatchTick() {
   await sweepStuckPinnedTabs();
 
   const invalidSlugs = cfg.invalidSlugs || [];
-  const campaignProgress = cfg.campaignProgress || {};
+  const roundMaps = await roundPrelude(cfg, list, Date.now());
+  const campaignProgress = roundMaps.progress;
+  const rounds = roundMaps.rounds;
   const emptyUntil = cfg.emptyUntil || {};
   const gameWaitUntil = cfg.gameWaitUntil || {};
   const quota = Math.max(1, cfg.tabQuota || DEFAULT_TAB_QUOTA);
@@ -1511,6 +1685,7 @@ async function autoWatchTick() {
     !isGameDone(g.slug, campaignProgress) &&
     !isGameBlocked(g.slug, invalidSlugs) &&
     !((gameWaitUntil[g.slug] || 0) > now) &&
+    !roundParked(rounds, g.slug, now) &&
     !lacksOpenCampaign(g, cfg.openCampaigns)
   );
 
@@ -1520,7 +1695,7 @@ async function autoWatchTick() {
     // same as "all done". Only call it done when at least one game is
     // genuinely finished/expired and none are merely waiting.
     const anyWaiting = list.some((g) =>
-      (gameWaitUntil[g.slug] || 0) > now || lacksOpenCampaign(g, cfg.openCampaigns) || isGameBlocked(g.slug, invalidSlugs)
+      (gameWaitUntil[g.slug] || 0) > now || roundParked(rounds, g.slug, now) || lacksOpenCampaign(g, cfg.openCampaigns) || isGameBlocked(g.slug, invalidSlugs)
     );
     if (anyWaiting) {
       await teardownAllWatch("all games waiting on a start date / open campaign / slug retry");
@@ -1795,6 +1970,47 @@ async function handleDirectoryUnknownCategory(msg) {
   }
 }
 
+// Move the per-slug state of entries whose slug changes (moves: [[from, to], ...]); returns what to write. Must run inside
+// serialized(). If the new slug already has state, ITS state wins (it is the live one) - except what only ever grows and is
+// safe to unite: the retired campaign ids and the retired reward names of its round. The old key is gone afterwards. The
+// watch tab of the old slug is closed and its transient records dropped (its page is the old slug's directory): the next
+// scheduler pass opens one tab under the new slug, so none is orphaned or opened twice.
+const SLUG_STATE_MAPS = ["gameWaitUntil", "campaignProgress", "blockedChannels", "slotChangeAt", "pinnedNoDrops"];
+const SLUG_RESET_MAPS = ["invalidSlugs", "emptyUntil"]; // about the OLD slug's directory page: dropped, the new slug starts fresh (as applyResolvedSlug does)
+const SLUG_TAB_MAPS = ["watchTabs", "watchMeta", "dropSignals", "idlePinned"];
+async function moveSlugState(moves) {
+  const cfg = await browser.storage.local.get([...SLUG_STATE_MAPS, ...SLUG_RESET_MAPS, ...SLUG_TAB_MAPS, "roundState", "retiredCampaignIds"]);
+  const out = {};
+  const plain = (v) => (v && typeof v === "object" && !Array.isArray(v) ? { ...v } : {});
+  for (const k of [...SLUG_STATE_MAPS, ...SLUG_RESET_MAPS, ...SLUG_TAB_MAPS, "roundState", "retiredCampaignIds"]) out[k] = plain(cfg[k]);
+  for (const [from, to] of moves) {
+    if (from === to) continue;
+    const tabId = out.watchTabs[from];
+    if (tabId) { try { await browser.tabs.remove(tabId); } catch { /* already closed */ } }
+    for (const k of SLUG_TAB_MAPS) delete out[k][from];
+    for (const k of SLUG_RESET_MAPS) { delete out[k][from]; delete out[k][to]; }
+    for (const k of SLUG_STATE_MAPS) {
+      if (!(from in out[k])) continue;
+      if (!(to in out[k])) out[k][to] = out[k][from];
+      delete out[k][from];
+    }
+    if (out.retiredCampaignIds[from] || out.retiredCampaignIds[to]) {
+      out.retiredCampaignIds[to] = [...new Set([...(out.retiredCampaignIds[to] || []), ...(out.retiredCampaignIds[from] || [])])].slice(-RETIRED_IDS_MAX);
+    }
+    delete out.retiredCampaignIds[from];
+    const a = out.roundState[from];
+    const b = out.roundState[to];
+    if (a && b) {
+      const names = { ...(b.retiredNames || {}) };
+      for (const [n, c] of Object.entries(a.retiredNames || {})) names[n] = (names[n] || 0) + c;
+      out.roundState[to] = { ...b, retiredNames: names, namesUnknown: !!(a.namesUnknown || b.namesUnknown) };
+    } else if (a) out.roundState[to] = a;
+    delete out.roundState[from];
+    log(from, `resolved to ${to}: its progress, start date, round, retired campaigns and tab were moved${a && b ? " (the new slug already had state: its own state wins, retired campaigns united)" : ""}`);
+  }
+  return out;
+}
+
 // swap a wrong slug for the resolved one everywhere it's keyed, cache it in
 // gameSlugMap so future openCampaigns snapshots get it right first time, and
 // re-run the scheduler so the directory tab reopens with the correct slug.
@@ -1802,7 +2018,7 @@ async function applyResolvedSlug(badSlug, goodSlug) {
   await serialized(async () => {
     const cfg = await browser.storage.local.get([
       "watchList", "invalidSlugs", "emptyUntil", "gameWaitUntil",
-      "campaignProgress", "gameSlugMap", "watchTabs", "openCampaigns",
+      "campaignProgress", "gameSlugMap", "watchTabs", "openCampaigns", "roundState", "retiredCampaignIds",
     ]);
     const watchList = (cfg.watchList || []).map(
       (g) => (g.slug === badSlug ? { ...g, slug: goodSlug } : g)
@@ -1820,6 +2036,8 @@ async function applyResolvedSlug(badSlug, goodSlug) {
     delete emptyUntil[goodSlug];
     const gameWaitUntil = rekey(cfg.gameWaitUntil || {});
     const campaignProgress = rekey(cfg.campaignProgress || {});
+    const roundState = rekey(cfg.roundState || {}); // a renamed entry keeps its round and its retired campaigns
+    const retiredCampaignIds = rekey(cfg.retiredCampaignIds || {});
 
     const gameSlugMap = { ...(cfg.gameSlugMap || {}) };
     const ocEntry = cfg.openCampaigns && cfg.openCampaigns.bySlug &&
@@ -1834,7 +2052,7 @@ async function applyResolvedSlug(badSlug, goodSlug) {
     suppressWatchListReaction = true;
     try {
       await browser.storage.local.set({
-        watchList, invalidSlugs, emptyUntil, gameWaitUntil, campaignProgress, gameSlugMap, watchTabs,
+        watchList, invalidSlugs, emptyUntil, gameWaitUntil, campaignProgress, gameSlugMap, watchTabs, roundState, retiredCampaignIds,
       });
     } finally {
       suppressWatchListReaction = false;
@@ -1990,6 +2208,7 @@ async function handleInventoryCampaigns(signal) {
   }
   await browser.storage.local.set(set);
   await noteDiagInventory(Object.values(byId)).catch(() => {});
+  if (signal.dropFields && typeof signal.dropFields === "object") await noteDiagShape("dropFields", signal.dropFields, "Inventory");
   if (earned) {
     const text = `${earned.total} claimed in ${earned.campaigns} campaign(s) of ${earned.edges} item(s), newest ${earned.newestAt ? new Date(earned.newestAt).toISOString() : "?"}, oldest ${earned.oldestAt ? new Date(earned.oldestAt).toISOString() : "?"}, newest first: ${earned.newestFirst}, pageInfo: ${earned.pageInfo}`;
     if (text !== lastEarnedLog) { lastEarnedLog = text; log("[earnedDropRewards]", text); }
@@ -2027,8 +2246,10 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
   return serialized(async () => {
     const cfg = await browser.storage.local.get([
       "campaignProgress", "watchTabs", "watchMeta", "dropSignals", "gameIdMap", "gameActiveIds", "watchList",
-      "inventoryCampaigns", "gameSlugMap", "earnedRewards",
+      "inventoryCampaigns", "gameSlugMap", "earnedRewards", "roundState", "retiredCampaignIds",
     ]);
+    const rounds = { ...(cfg.roundState || {}) };
+    let roundsChanged = false;
     const progress = { ...(cfg.campaignProgress || {}) };
     const watchTabs = { ...(cfg.watchTabs || {}) };
     const watchMeta = { ...(cfg.watchMeta || {}) };
@@ -2071,8 +2292,14 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
     const matchedKeys = new Set();
     for (const game of watchList) {
       const key = game.slug;
+      // 0.6.31: campaigns this entry finished in an earlier round are ignored before anything is judged, and a
+      // same-named reward of a retired campaign in the Claimed section is not a claim of the new one
+      const rs = rounds[key] || null;
+      const retiredSet = new Set((cfg.retiredCampaignIds || {})[key] || []);
       const owned = campaigns
         .filter((c) => entryOwnsCard(game, c, ctx))
+        .filter((c) => !roundCardIsRetired(c, retiredSet, rs))
+        .map((c) => roundRecountCard(c, claimedMap, rs))
         .map((c0) => {
           const meta = c0.campaignId ? metaById[c0.campaignId] || null : null;
           let c = c0;
@@ -2090,14 +2317,26 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
             gameNames: meta && meta.gameName ? [normalizeGameName(meta.gameName)] : [],
           };
         });
-      const agg = aggregateEntryProgress(owned, entryExpectedCampaignIds(game, ctx));
+      const agg = aggregateEntryProgress(owned, entryExpectedCampaignIds(game, ctx).filter((id) => !retiredSet.has(id)));
       if (!agg) continue;
       matchedKeys.add(key);
+      if (rs && (rs.phase === "searching" || rs.phase === "no-new")) {
+        rounds[key] = { ...rs, phase: "found", fp: null, foundAt: Date.now() };
+        roundsChanged = true;
+        log(key, "new round: the new campaign showed up (its card)");
+      }
       // Second layer of evidence: the Inventory GQL says every tier of its campaigns is claimed
       // (a fully claimed campaign is still sent as ACTIVE until it ends, and the page can be
       // stale). It can only CONFIRM done - and what it confirmed stays confirmed while the same
       // campaigns match, even if a stale card says 0/1 again.
       const prevP = progress[key];
+      // the reward count of each campaign, remembered while the GQL record is known (earnedConfirmsEntry needs it when the card is gone)
+      agg.campaignBenefits = {};
+      for (const id of agg.campaignIds || []) {
+        const m = metaById[id];
+        const b = m && m.benefits > 0 ? m.benefits : prevP && prevP.campaignBenefits ? prevP.campaignBenefits[id] : null;
+        if (b > 0) agg.campaignBenefits[id] = b;
+      }
       const sameCampaigns = !!prevP && (agg.campaignIds || []).length > 0 && (agg.campaignIds || []).every((id) => (prevP.campaignIds || []).includes(id));
       if (!agg.allComplete && !agg.expired && agg.total > 0 &&
           (gqlCampaignsAllClaimed(agg.campaignIds, metaById) || (prevP && prevP.gqlConfirmed && prevP.allComplete && sameCampaigns))) {
@@ -2183,7 +2422,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
         }
         const gqlText = activeIds.map((id) => `${metaById[id].tiersClaimed}/${metaById[id].tiers} isClaimed=[${metaById[id].claimFlags == null ? "n/a" : metaById[id].claimFlags}]`).join(", ");
         const snapAge = cfg.inventoryCampaigns && cfg.inventoryCampaigns.at ? Math.round((Date.now() - cfg.inventoryCampaigns.at) / 60_000) : null;
-        const early = claimedConfirmsEntry(p, claimedMap);
+        const early = claimedConfirmsEntry(p, roundClaimedMap(claimedMap, rounds[key]));
         if (p.allTiersFull && early.confirmed) {
           const { probablyDone, probablyDoneSince, guardSince, guardTimedOut, ...rest } = p;
           progress[key] = { ...rest, claimed: p.total, allComplete: true, claimedDecided: true, missingScans: 0, updatedAt: Date.now() };
@@ -2223,9 +2462,12 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
       // once the Claimed section lists the rewards - that also makes the count
       // 5/5 instead of the 4/5 of the last reading; if it does not (yet), the
       // entry is "probably done" and nothing is closed or counted as finished.
-      const check = claimedConfirmsEntry(p, claimedMap);
+      const check = claimedConfirmsEntry(p, roundClaimedMap(claimedMap, rounds[key]));
       const since = p.probablyDoneSince || Date.now();
-      const inferred = !check.confirmed && Date.now() - since >= PROBABLY_DONE_TIMEOUT_MS;
+      // in a new round whose reward names collide with a retired campaign's, "30 minutes without the card" is no
+      // evidence for THIS campaign: inferred done only once the campaign itself has ended
+      const collide = roundNamesCollide(rounds[key], p.tierNames);
+      const inferred = !check.confirmed && Date.now() - since >= PROBABLY_DONE_TIMEOUT_MS && (!collide || (typeof p.expiresAt === "number" && Date.now() > p.expiresAt));
       if (check.confirmed || inferred) {
         const { probablyDone, probablyDoneSince, ...rest } = p;
         progress[key] = { ...rest, claimed: p.total, allComplete: true, inferredDone: inferred, missingScans: 0, updatedAt: Date.now() };
@@ -2248,7 +2490,7 @@ async function mergeInventoryProgress(campaigns, claimedList, { replay = false }
       }
     }
 
-    await browser.storage.local.set({ campaignProgress: progress, watchTabs, watchMeta, dropSignals });
+    await browser.storage.local.set({ campaignProgress: progress, watchTabs, watchMeta, dropSignals, ...(roundsChanged ? { roundState: rounds } : {}) });
     if (anyJustFinished) await autoWatchTick();
   });
 }
@@ -2895,6 +3137,9 @@ async function handleGqlDropSignal(msg, tab) {
   if (msg.signal.kind === "integrityFailed" || msg.signal.kind === "dropsOpOk") return claimQueued(() => handleIntegritySignal(msg.signal));
   if (msg.signal.kind === "claimNotLinked" || msg.signal.kind === "claimRequest") return;
   if (msg.signal.kind === "inventoryCampaigns") return handleInventoryCampaigns(msg.signal);
+  // structure of real responses, for Export diagnostics only (0.6.31): nothing acts on it
+  if (msg.signal.kind === "dashboardShape" && msg.signal.shape) return noteDiagShape("dashboard", msg.signal.shape);
+  if (msg.signal.kind === "dropShape" && msg.signal.shape) return noteDiagShape("dropFields", msg.signal.shape, msg.signal.shape.source || "DropCampaignDetails");
   if (msg.signal.kind === "inventoryUnreadable") { // errors / integrity failure / no currentUser or inventory: NOT "nothing in progress"
     logOnChange("inventory-unreadable", String(msg.signal.why), "[inventory GQL] response not usable (" + msg.signal.why + ") - the stored snapshot of campaigns is kept as it was");
     return;
@@ -3181,11 +3426,12 @@ browser.storage.onChanged.addListener(async (changes, area) => {
   }
 
   if (changes.watchList && !suppressWatchListReaction) {
-    const newList = changes.watchList.newValue || [];
-    const slugs = new Set(newList.map((g) => g.slug));
     // read-modify-write of invalidSlugs / gameWaitUntil: through the same queue as every other writer of them
     await serialized(async () => {
-      const cfg = await browser.storage.local.get(["invalidSlugs", "gameWaitUntil", "campaignProgress"]);
+      const cfg = await browser.storage.local.get(["watchList", "invalidSlugs", "gameWaitUntil", "campaignProgress", "roundState", "retiredCampaignIds"]);
+      // the list that is stored NOW, not the one in the event: with Firefox 66+ an event can arrive after later writes, and
+      // pruning by an older list would delete the state of an entry that has been added (or renamed) since
+      const slugs = new Set((cfg.watchList || []).map((g) => g.slug));
       const prevInvalidSlugs = cfg.invalidSlugs;
       const invalidSlugs = { ...(prevInvalidSlugs && !Array.isArray(prevInvalidSlugs) ? prevInvalidSlugs : {}) };
       for (const s of Object.keys(invalidSlugs)) {
@@ -3203,7 +3449,13 @@ browser.storage.onChanged.addListener(async (changes, area) => {
       for (const s of Object.keys(campaignProgress)) {
         if (!slugs.has(s)) { delete campaignProgress[s]; progressPruned = true; }
       }
-      await browser.storage.local.set({ invalidSlugs, ...(waitPruned ? { gameWaitUntil } : {}), ...(progressPruned ? { campaignProgress } : {}) });
+      // the round of an entry that is gone (and the campaigns it had retired) goes with it
+      const roundState = { ...(cfg.roundState || {}) };
+      const retiredCampaignIds = { ...(cfg.retiredCampaignIds || {}) };
+      let roundPruned = false;
+      for (const s of Object.keys(roundState)) if (!slugs.has(s)) { delete roundState[s]; roundPruned = true; }
+      for (const s of Object.keys(retiredCampaignIds)) if (!slugs.has(s)) { delete retiredCampaignIds[s]; roundPruned = true; }
+      await browser.storage.local.set({ invalidSlugs, ...(waitPruned ? { gameWaitUntil } : {}), ...(progressPruned ? { campaignProgress } : {}), ...(roundPruned ? { roundState, retiredCampaignIds } : {}) });
     });
     await serialized(autoWatchTick);
     // re-resolve names / open-campaign status for the new list against
@@ -3226,6 +3478,9 @@ browser.storage.onChanged.addListener(async (changes, area) => {
   // popup's per-game "start watching from <date>" picker writes gameWaitUntil
   // directly - re-run the scheduler so a newly-set date pulls a tab now, and
   // a cleared/passed one lets the game back in
+  if (changes.startDateEdit && changes.startDateEdit.newValue) {
+    await handleStartDateEdit(changes.startDateEdit.newValue); // the user's own edit (see handleStartDateEdit): a round is scheduled / moved / cancelled / started
+  }
   if (changes.gameWaitUntil && !suppressWatchListReaction) {
     await serialized(autoWatchTick);
   }
