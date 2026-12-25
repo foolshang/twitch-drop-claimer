@@ -3542,3 +3542,9 @@ the check's tab, added to the finished check's record when handled late, and nev
 **Tried on real Twitch (user's Firefox, 2026-12-26, r9).** Don't Starve Together was watched 45 min without a reading -> visit opened -> dashboard
 answered -> 1 details answer (`allow` keys: __typename, channels, isEnabled=true) -> judged finished from `earnedDropRewards` -> tab closed after
 7 s, no refusal. Not yet seen live: the daily look finding a new campaign, and a game with several campaigns.
+
+**Release (2026-12-26).** Final `BUILD_MARKER` `2026-12-26-r10`. Committed as 5962353 and submitted to the LISTED channel with
+`npm run submit:listed -- --release-notes=docs/release-notes-0.6.32.md` (notes: 1008 characters, everything since 0.6.31). Manifest unchanged since
+0.6.31 except the version (no permission prompt on update). Full suite 45/45, lint 0 / 0 / 0. AMO: validation passed, no agreement prompt, the version
+was approved and the signed xpi downloaded to `web-ext-artifacts/33d37586a96d443fa884-0.6.32.xpi`; recorded in the git-ignored
+`.amo-submitted-versions.json`. The real-Twitch try above was on r9; r10 adds only the row counts at the click.
