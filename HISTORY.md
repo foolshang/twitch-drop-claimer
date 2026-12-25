@@ -3481,3 +3481,64 @@ harness can now fire the real `storage.onChanged` listener (`storageChanged`). `
 last listed release 0.6.26). Manifest permissions, host permissions, content scripts and CSP checked identical to 0.6.26 (no permission prompt on update). Full suite
 42/42, lint 0 / 0 / 0. AMO: validation passed, no agreement prompt, the version was approved and the signed xpi downloaded to
 `web-ext-artifacts/33d37586a96d443fa884-0.6.31.xpi`; recorded in the git-ignored `.amo-submitted-versions.json`.
+
+## 2026-12-25 - 0.6.32: watch complete, channel-restricted campaigns, entries without a reading (#47, #48)
+
+**Watched for hours, nothing to earn (#47, Enshrouded).** Every tier was at 100%, none claimed (the game account could not be linked), and the entry
+stayed watched. inject.js now sends `self.isAccountConnected`, `accountLinkURL` and each drop's `requiredMinutesWatched` / `requiredSubs` /
+`currentMinutesWatched` / `isClaimed`. A campaign is *watch complete* when every tier with minutes > 0 is claimed, has its minutes or a full bar
+(`campaignWatchState`); the tab is then closed. `need-link` (Twitch says not connected) and `subs-only` (only subscription rewards left) count as
+finished for the scheduler and auto-off, and no text says "all claimed". `claim-wait` (connected, or the field is missing) is waiting, not done.
+When a campaign flips from not connected to connected, its "not linked" claim stops are cleared. A new start date can retire any watch-complete
+campaign, never one with an unearned tier. The real value of `isAccountConnected` for that report is unknown: it is now logged and in diagnostics.
+This replaces 0.6.31's behaviour for an unclaimed subscription-only reward (it kept the game unfinished).
+
+**Restricted campaigns never counted (#48, Don't Starve Together).** A game entry owned only unrestricted campaigns, so a game whose campaign has
+`allow.channels` had no progress at all. It now owns the in-progress restricted campaigns when no unrestricted one of the game is known (GQL, page or
+its own record) and no `@channel` entry on the list is named by them. The Rust rule is unchanged otherwise, and a verdict built only from restricted
+campaigns is dropped when an unrestricted one appears. The directory pick prefers allow-list channels. Unowned campaigns are now logged.
+Known limit: if the only known campaign is a restricted one that is already complete, the entry is done and the general one cannot show up by itself.
+
+**Safety net.** An entry watched 3 h without any progress reading of its own is paused (waiting, not done) and retried every 6 h for 1 h
+(`noReading`). Offline pinned channels do not count as watched time.
+
+**Review fixes (build r6).**
+- Records of 0.6.30 / 0.6.31 have no `generalIds`, so a finished game was reopened by a streamer campaign. A game record without that field counts
+  as having a general campaign (before 0.6.32 a game entry could own no other kind).
+- A leftover, already complete streamer campaign finished a game that was never watched. A restricted-only record now finishes a game entry only if
+  the entry was seen earning it (`earningSeen`: a reading with a watch tab and an unearned watch tier). Otherwise the card is no reading at all.
+  Consequence: a restricted campaign completed without the extension watching never shows as done; the entry pauses and retries instead.
+- The 3 h safety net counts time only while Inventory scans arrive (within 5 min). content.js sends none while the Claimed section is not on the
+  page. Per the 0.6.9 notes (Twitch's bundle, not re-checked live) an account with no claims still has the heading and an empty-state message.
+- #45: 5 refusals in a row (over 60 s apart, no success between) show a warning without stopping auto-claim (storage.session `integrityRepeat`).
+- #46: an invalid `overwatch` category becomes `overwatch-2`; an invalid slug is also learned from the Inventory GQL's `game.slug` by game id.
+  A rename now moves all per-slug state (`moveSlugState`) and is remembered (`replacedSlugs`) so a later snapshot does not undo it.
+- The 3 h count of a new round (0.6.31) also runs only while Inventory scans arrive.
+
+**Automatic campaign checks (build r8).**
+- ViewerDropsDashboard (every campaign) and DropCampaignDetails (watch / sub-only tiers, benefit count and names, `allow.channels`) are stored by
+  campaign id (`campaignStore`). Any `allow` shape other than null / a list of {id, name} is "unknown" and goes to diagnostics.
+- A game entry with no record is finished when every ACTIVE campaign of its game is known and every watch reward is in `earnedDropRewards`.
+- A finished entry starts one new round per new campaign; subscription-only and foreign restricted campaigns are remembered and ignored.
+- The extension opens All Campaigns itself (0.6.14 had removed an automatic tab because it got in the way of browsing): one inactive tab in the
+  watch window, only the box-art row of the game by game id, closed in every case after at most 60 s; for a game watched 45 min without a reading,
+  and once a day for finished games; at most 3 a day, 24 h per entry, none for 24 h after an integrity refusal. Switch in the popup (on by default).
+  Nothing runs while the extension is off. The tab is recognised by a session tab value (and its URL marker), never by id alone.
+- Not verified on real Twitch: the DropCampaignDetails field names, the row markup (the fixture was built from a description) and the visit itself.
+
+**Review of r8 (build r9).**
+- Several tiers can give the same reward: every reward of every tier now counts (stored details and the Inventory record), repeated names are kept,
+  and one claimed item never finishes such a campaign. A sub tier giving a watch tier's reward makes the names useless: all items are then required.
+- Only the check tab's own refusal stops a check (another tab's only when it sets `integrityFlag` / `integrityRepeat`): a refused dashboard or campaign
+  details blocks for 24 h; another operation refused there while the list answers closes the check without the block (it still counts toward 3 a day).
+  A refused DropCampaignDetails is now reported.
+- Export diagnostics / state dump: `lastCampaignCheck` (kind, times, why it ended, dashboard answered, rows found / clicked, details answers, `allow`
+  key names and isEnabled) and `allowIsEnabledFalseSeen`. `isEnabled = false` is reported, not acted on.
+
+**Row counts at the click (build r10).** The check could end before content.js reported its counts with the next step, leaving
+`lastCampaignCheck.rowsFound` / `rowsClicked` at 0. They are now also sent at the click itself (never awaited, errors swallowed), only stored for
+the check's tab, added to the finished check's record when handled late, and never lowered.
+
+**Tried on real Twitch (user's Firefox, 2026-12-26, r9).** Don't Starve Together was watched 45 min without a reading -> visit opened -> dashboard
+answered -> 1 details answer (`allow` keys: __typename, channels, isEnabled=true) -> judged finished from `earnedDropRewards` -> tab closed after
+7 s, no refusal. Not yet seen live: the daily look finding a new campaign, and a game with several campaigns.

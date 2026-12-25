@@ -77,7 +77,8 @@ async function testAGuardNeverLoopsSilentlyForEver() {
   p = w.progress("rust");
   assert.strictEqual(p.probablyDone, true, "falls through to 'probably done': " + JSON.stringify(p));
   assert.ok(!p.allComplete, "not confirmed, not done yet");
-  assert.ok(w.bg.local.watchTabs.rust, "the tab stays until the Claimed section shows the rewards or 30 min pass");
+  assert.ok(!w.bg.local.watchTabs.rust, "0.6.32: every tier was at 100% (watch complete), so no tab is held open while the verdict waits");
+  assert.strictEqual(p.watchState, "claim-wait");
   assert.ok(logs(w).some((l) => /not waiting for it any longer/.test(l)), "and it says so");
 
   w.clock.advanceTo(w.clock.now + PROBABLY(w) + MIN); // the existing 30-minute rule
@@ -122,7 +123,7 @@ async function testDiagnosticsInTheLogAndTheReport() {
   const w = await guardWorld(100);
   assert.ok(logs(w).some((l) => /\[inventory GQL\] 1 campaign\(s\) in progress; rust: "Rust Isles General[^"]*" ACTIVE tiers=5 claimed=4 isClaimed=\[TTTTF\]/.test(l)), "per GQL: count + status/tiers/claimed + raw flags: " + logs(w).filter((l) => /inventory GQL/.test(l)).join("|"));
   await gql(w, [sig(GENERAL, { flags: "TTTT?" }), { ...sig({ id: "other-1", name: "Someone else's" }), gameName: "Other", gameId: "999" }]);
-  assert.ok(logs(w).some((l) => /2 campaign\(s\) in progress; rust: .*isClaimed=\[TTTT\?\]/.test(l) && !/Someone else/.test(l)), "only the campaigns a watch-list entry owns are listed");
+  assert.ok(logs(w).some((l) => /2 campaign\(s\) in progress; rust: .*isClaimed=\[TTTT\?\]/.test(l) && /not owned by any entry: "Someone else's" \(unrestricted/.test(l)), "owned campaigns with their tiers, the others named as not owned");
 
   const life = vm.runInContext("lifecycleLogBuffer.slice()", w.bg.ctx);
   assert.ok(life.some((l) => /BUILD_MARKER 2026-12-\d\d-r\d/.test(l)), "BUILD_MARKER is logged at load, in the lifecycle buffer: " + life.join("|"));

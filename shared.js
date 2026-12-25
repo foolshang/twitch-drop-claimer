@@ -7,7 +7,7 @@
 // value out loud when asking for a fresh test - lets whoever's testing
 // confirm from the background console alone that Firefox is actually running
 // this exact source tree, not a stale reload/cached build/old .xpi.
-const BUILD_MARKER = "2026-12-25-r4";
+const BUILD_MARKER = "2026-12-26-r10";
 
 const ALIASES = {
   // Path of Exile
@@ -43,6 +43,9 @@ const ALIASES = {
 // Accents are folded, not deleted: "Pokémon UNITE" is "pokemon-unite" (it was "pok-mon-unite", so its
 // campaign never matched). Combining marks are dropped after a canonical decomposition.
 const foldAccents = (s) => String(s || "").normalize("NFD").replace(/\p{M}/gu, "");
+
+// Slugs a game's name leads to that are not its directory: used only once that directory page proved invalid (#46).
+const SLUG_FALLBACKS = { overwatch: "overwatch-2" };
 
 function toSlug(input) {
   const key = foldAccents((input || "").trim().toLowerCase());
@@ -287,7 +290,31 @@ function cardIsExpired(card, meta, activeSlugs) {
   return !(activeSlugs && card.slug && activeSlugs.has(card.slug));
 }
 
-// ctx: { metaById, gameSlugMap, activeSlugs } - all optional
+// Is an unrestricted ("general") campaign of a game entry's game known: in progress in the Inventory GQL, on the
+// page, or already part of the entry's record? Then the restricted ones are for @channel entries only (Rust).
+function generalCampaignKnown(g, ctx = {}) {
+  const record = ctx.progress && ctx.progress[g.slug];
+  if (record && Array.isArray(record.generalIds) && record.generalIds.length > 0) return true;
+  // a record of 0.6.31 or older (no generalIds field): a game entry could only own unrestricted campaigns then
+  if (record && !("generalIds" in record) && ((record.campaignIds || []).length > 0 || record.total > 0)) return true;
+  for (const meta of Object.values(ctx.metaById || {})) {
+    if (meta && meta.status === "ACTIVE" && !isSubOnlyMeta(meta) && cardChannels(null, meta).length === 0 && cardGameSlugs(null, meta, ctx.gameSlugMap).has(g.slug)) return true;
+  }
+  return (ctx.cards || []).some((card) => {
+    const meta = card && card.campaignId && ctx.metaById ? ctx.metaById[card.campaignId] || null : null;
+    return cardChannels(card, meta).length === 0 && cardGameSlugs(card, meta, ctx.gameSlugMap).has(g.slug) && !cardIsExpired(card, meta, ctx.activeSlugs);
+  });
+}
+
+// May a GAME entry own this restricted campaign (0.6.32)? Only when there is no general one, and no @channel entry
+// on the list is named by it. Whichever channel was watched does not matter: drops of one campaign are earned on any
+// of its channels.
+function gameOwnsRestricted(g, channels, ctx = {}) {
+  if ((ctx.watchList || []).some((p) => p.pinnedChannel && channels.includes(lcChannel(p.channel)))) return false;
+  return !generalCampaignKnown(g, ctx);
+}
+
+// ctx: { metaById, gameSlugMap, activeSlugs, watchList, progress, cards } - all optional
 function entryOwnsCard(g, card, ctx = {}) {
   const meta = card && card.campaignId && ctx.metaById ? ctx.metaById[card.campaignId] || null : null;
   const channels = cardChannels(card, meta);
@@ -296,7 +323,13 @@ function entryOwnsCard(g, card, ctx = {}) {
     if (!channels.includes(lcChannel(g.channel))) return false;
     return !cardIsExpired(card, meta, ctx.activeSlugs); // only ACTIVE campaigns count
   }
-  return channels.length === 0 && games.has(g.slug);
+  if (!games.has(g.slug)) return false;
+  if (channels.length === 0) return true;
+  // restricted: in progress, or one the entry's record already holds (so it can read as expired when it ends)
+  const record = ctx.progress && ctx.progress[g.slug];
+  const held = !!(record && card.campaignId && (record.campaignIds || []).includes(card.campaignId));
+  if (cardIsExpired(card, meta, ctx.activeSlugs) && !held) return false;
+  return gameOwnsRestricted(g, channels, ctx);
 }
 
 // the campaigns the Inventory GQL says an entry has in progress (for "is every
@@ -309,7 +342,7 @@ function entryExpectedCampaignIds(g, ctx = {}) {
     const games = cardGameSlugs(null, meta, ctx.gameSlugMap);
     if (g.pinnedChannel) {
       if (!channels.includes(lcChannel(g.channel))) continue;
-    } else if (channels.length > 0 || !games.has(g.slug)) {
+    } else if (!games.has(g.slug) || (channels.length > 0 && !gameOwnsRestricted(g, channels, ctx))) {
       continue;
     }
     out.push(meta.id);
@@ -359,6 +392,203 @@ function aggregateEntryProgress(cards, expectedIds) {
     campaignGameNames: uniq(earn.flatMap((c) => c.gameNames || [])),
   };
 }
+
+// ---- watch complete (0.6.32) -------------------------------------------------------------------------------------
+// Every tier that needs watching is earned (claimed, its minutes are there, or its bar is full): watching longer
+// earns nothing, whether or not the rewards can be claimed. card: what the page shows (may be null), meta: the
+// Inventory GQL record (may be null). Returns null (something left to watch, or it cannot be told) or
+//   { state: "complete"   - nothing left to claim,
+//            "subs-only"  - only rewards that need a paid subscription are left,
+//            "need-link"  - earned, unclaimed, and Twitch says the game account is NOT connected,
+//            "claim-wait" - earned, unclaimed, account connected or unknown,
+//     watched, total }   - tiers that need watching
+function campaignWatchState(card, meta) {
+  const tiers = card && Array.isArray(card.tiers) ? card.tiers : [];
+  const full = tiers.length > 0 && tiers.every((t) => t && t.full === true);
+  const cardClaimed = !!card && card.total > 0 && card.claimed >= card.total;
+  const drops = meta && Array.isArray(meta.drops) ? meta.drops : [];
+  if (drops.length === 0) {
+    if (cardClaimed) return { state: "complete", watched: card.total, total: card.total };
+    return full ? { state: "claim-wait", watched: tiers.length, total: tiers.length } : null;
+  }
+  const watch = drops.filter((d) => d.min > 0);
+  const rest = drops.filter((d) => !(d.min > 0));
+  const subs = rest.filter((d) => d.subs > 0 && d.claimed !== true);
+  // a tier that asks for neither minutes nor a subscription (or whose minutes are not said): cannot be told
+  if (rest.some((d) => d.claimed !== true && !(d.min === 0 && d.subs > 0))) return null;
+  const barsCover = full && tiers.length >= watch.length;
+  if (!watch.every((d) => d.claimed === true || (d.cur != null && d.cur >= d.min) || barsCover)) return null;
+  const claimedAll = watch.every((d) => d.claimed === true) || (cardClaimed && card.total >= watch.length);
+  const state = claimedAll ? (subs.length ? "subs-only" : "complete") : meta.linked === false ? "need-link" : "claim-wait";
+  return { state, watched: watch.length, total: watch.length };
+}
+
+// The watch state of an entry: every one of its campaigns (the cards, and those the Inventory GQL lists without a
+// card) watch complete. null = keep watching, or everything is claimed (allComplete says that).
+function entryWatchState(cards, expectedIds, metaById = {}) {
+  const active = (cards || []).filter((c) => !c.expiredFinal);
+  if (active.length === 0) return null;
+  const seen = new Set((cards || []).map((c) => c.campaignId).filter(Boolean));
+  const items = active.map((c) => ({ card: c, meta: c.campaignId ? metaById[c.campaignId] || null : null }))
+    .concat((expectedIds || []).filter((id) => !seen.has(id)).map((id) => ({ card: null, meta: metaById[id] || null })));
+  const states = items.map((x) => ({ ...x, s: campaignWatchState(x.card, x.meta) }));
+  if (states.some((x) => !x.s)) return null;
+  const state = ["claim-wait", "need-link", "subs-only"].find((name) => states.some((x) => x.s.state === name));
+  if (!state) return null;
+  const linkOf = states.filter((x) => x.s.state === "need-link");
+  const ends = linkOf.map((x) => (x.meta && x.meta.endAt) || (x.card && x.card.expiresAt)).filter((t) => typeof t === "number");
+  return {
+    watchState: state,
+    watchedTiers: states.reduce((n, x) => n + x.s.watched, 0),
+    watchTiers: states.reduce((n, x) => n + x.s.total, 0),
+    linkUrl: linkOf.map((x) => x.meta && x.meta.linkUrl).find(Boolean) || null,
+    linkEnd: ends.length ? Math.min(...ends) : null,
+  };
+}
+
+// does any entry count as finished although something of it is not claimed (so no text may say "all claimed")?
+const anyFinishedUnclaimed = (watchList, progress) => (watchList || []).some((g) => watchStateFinished((progress || {})[g.slug]));
+
+// ---- what Twitch has (0.6.32) ---------------------------------------------------------------------------------
+// campaignStore = { at: when the All Campaigns list was last read,
+//   byId: { id: { gameId, gameName, name, startAt, endAt, status } }   - the campaigns that have not ended,
+//   details: { id: { watch, subs, benefits, watchBenefits, watchNames, channels: null | [..] | "unknown", endAt } } }
+const CAMPAIGN_STORE_FRESH_MS = 24 * 60 * 60 * 1000;
+
+// a campaign the Inventory GQL shows to have no watch tier at all, only subscription rewards
+function isSubOnlyMeta(meta) {
+  const drops = meta && Array.isArray(meta.drops) ? meta.drops : [];
+  return drops.length > 0 && drops.every((d) => d && d.min === 0 && d.subs > 0);
+}
+
+// what a campaign asks for: its stored details, else the Inventory GQL record. null = unknown.
+function campaignInfo(id, ctx) {
+  const d = ctx.store && ctx.store.details && ctx.store.details[id];
+  if (d) return d;
+  const m = ctx.metaById && ctx.metaById[id];
+  const drops = m && Array.isArray(m.drops) ? m.drops : [];
+  if (!drops.length || !drops.every((t) => t && (t.min > 0 || (t.min === 0 && t.subs > 0)))) return null;
+  const watch = drops.filter((t) => t.min > 0).length;
+  const subs = drops.length - watch;
+  const benefits = m.benefits >= drops.length ? m.benefits : 0; // fewer rewards than tiers: some tier's are unknown
+  return { watch, subs, benefits, watchBenefits: subs ? 0 : benefits, watchNames: [], channels: m.channels || null, claimedAllWatch: watch > 0 && drops.every((t) => !(t.min > 0) || t.claimed === true) };
+}
+
+// Are the CLAIMED items of this campaign enough for every watch tier? false = not, or it cannot be told.
+function watchRewardsClaimed(id, info, earned) {
+  if (info.claimedAllWatch) return true;
+  const rec = earned && earned.byCampaign && earned.byCampaign[id];
+  if (!rec || !(info.benefits > 0)) return false;
+  if (rec.n >= info.benefits) return true;
+  if (!info.subs) return info.watchBenefits > 0 && rec.n >= info.watchBenefits;
+  // subscription rewards are claimed items too: only the names say which ones were claimed
+  if (info.namesAmbiguous || !info.watchNames.length || info.watchNames.length !== info.watchBenefits) return false;
+  const have = new Map();
+  for (const n of rec.names || []) have.set(n, (have.get(n) || 0) + 1);
+  return info.watchNames.every((n) => { const k = have.get(n) || 0; have.set(n, k - 1); return k > 0; });
+}
+
+const campaignLive = (c, now) => !!c && c.status === "ACTIVE" && !(c.endAt < now);
+const storeFresh = (store, now) => !!store && !!store.byId && now - store.at <= CAMPAIGN_STORE_FRESH_MS;
+
+// the live campaigns of the list that are this entry's game
+function entryCampaigns(g, ctx) {
+  const map = ctx.gameSlugMap || {};
+  const slug = g.pinnedChannel ? g.gameSlug : g.slug;
+  return Object.entries((ctx.store && ctx.store.byId) || {})
+    .filter(([, c]) => campaignLive(c, ctx.now) && ((g.gameId && c.gameId === String(g.gameId)) || (slug && (map[c.gameId] || (ctx.replaced || {})[toSlug(c.gameName)] || toSlug(c.gameName)) === slug)))
+    .map(([id, c]) => ({ id, ...c }));
+}
+
+const onPinnedEntry = (channels, ctx) => (ctx.watchList || []).some((p) => p.pinnedChannel && channels.includes(lcChannel(p.channel)));
+
+// Is everything watching can earn for this entry's game already claimed? { state: "finished" | "open" | "unknown" }
+// ("unknown" is never finished). ctx: { store, metaById, earned, gameSlugMap, replaced, watchList, retired, now }
+function judgeEntry(g, ctx) {
+  const unknown = { state: "unknown" };
+  if (!storeFresh(ctx.store, ctx.now)) return unknown;
+  let list;
+  if (g.pinnedChannel) {
+    const channel = lcChannel(g.channel);
+    const all = Object.entries(ctx.store.byId).filter(([, c]) => campaignLive(c, ctx.now)).map(([id, c]) => ({ id, ...c }));
+    const mine = all.filter((c) => { const i = campaignInfo(c.id, ctx); return i && Array.isArray(i.channels) && i.channels.includes(channel); });
+    const games = new Set(mine.map((c) => c.gameId));
+    list = all.filter((c) => games.has(c.gameId));
+  } else list = entryCampaigns(g, ctx);
+  list = list.filter((c) => !(ctx.retired && ctx.retired.has(c.id)));
+  if (!list.length) return unknown;
+  const withWatch = [];
+  for (const c of list) {
+    const info = campaignInfo(c.id, ctx);
+    if (!info) return unknown;
+    if (!(info.watch > 0)) continue; // subscription only: nothing to watch for
+    if (info.channels === "unknown") return unknown;
+    withWatch.push({ ...c, info });
+  }
+  let counted;
+  if (g.pinnedChannel) counted = withWatch.filter((c) => (c.info.channels || []).includes(lcChannel(g.channel)));
+  else {
+    const general = withWatch.filter((c) => !c.info.channels);
+    counted = general.length ? general : withWatch.filter((c) => !onPinnedEntry(c.info.channels, ctx));
+  }
+  if (!counted.length || !ctx.earned) return unknown;
+  if (!counted.every((c) => watchRewardsClaimed(c.id, c.info, ctx.earned))) return { state: "open" };
+  const subsOnly = counted.some((c) => c.info.subs > 0 && !((ctx.earned.byCampaign[c.id] || {}).n >= c.info.benefits));
+  return { state: "finished", counted, subsOnly, restrictedOnly: !g.pinnedChannel && counted.every((c) => !!c.info.channels) };
+}
+
+// the progress record of an entry judged finished
+function finishedRecord(g, judged, now) {
+  const c = judged.counted;
+  const tiers = c.reduce((n, x) => n + x.info.watch, 0);
+  const ids = c.map((x) => x.id);
+  const totals = Object.fromEntries(c.map((x) => [x.id, x.info.watch]));
+  const tierNames = c.flatMap((x) => x.info.watchNames || []);
+  const ends = c.map((x) => x.endAt).filter((t) => typeof t === "number");
+  const starts = c.map((x) => x.startAt).filter((t) => typeof t === "number");
+  return {
+    label: g.input, claimed: tiers, total: tiers, allComplete: !judged.subsOnly, expired: false, accountNotConnected: false,
+    ...(judged.subsOnly ? { watchState: "subs-only", watchedTiers: tiers, watchTiers: tiers } : {}),
+    campaignIds: ids, campaignNames: c.map((x) => x.name).filter(Boolean), campaignTotals: totals, tierNames,
+    unnamedTiers: Math.max(0, tiers - tierNames.length),
+    campaignStartAt: starts.length ? Math.max(...starts) : null, expiresAt: ends.length ? Math.min(...ends) : null,
+    ...(g.pinnedChannel ? {} : { generalIds: judged.restrictedOnly ? [] : ids, restrictedOnly: judged.restrictedOnly }),
+    fromCatalog: true, gqlConfirmed: !judged.subsOnly, missingScans: 0, updatedAt: now,
+  };
+}
+
+// Campaigns of the list that are NEW for a finished entry: { reopen: [ids], ignore: [ids], unknown: [ids] }
+function newCampaigns(g, p, ctx) {
+  const out = { reopen: [], ignore: [], unknown: [] };
+  if (!storeFresh(ctx.store, ctx.now) || !p || typeof p.campaignStartAt !== "number" || !ctx.earned) return out;
+  const skip = new Set([...(p.campaignIds || []), ...(ctx.retired || []), ...(ctx.ignored || []), ...(ctx.reopened || [])]);
+  let list = entryCampaigns(g, ctx);
+  if (g.pinnedChannel) {
+    const channel = lcChannel(g.channel);
+    list = Object.entries(ctx.store.byId).filter(([id, c]) => campaignLive(c, ctx.now) && ((campaignInfo(id, ctx) || {}).channels || []).includes(channel)).map(([id, c]) => ({ id, ...c }));
+  }
+  for (const c of list) {
+    if (skip.has(c.id) || !(c.startAt > p.campaignStartAt)) continue;
+    const info = campaignInfo(c.id, ctx);
+    if (!info || (info.watch > 0 && info.channels === "unknown")) { out.unknown.push(c.id); continue; }
+    if (!(info.watch > 0)) out.ignore.push(c.id);
+    else if (watchRewardsClaimed(c.id, info, ctx.earned)) continue;
+    else if (g.pinnedChannel) out.reopen.push(c.id);
+    else if (!info.channels) out.reopen.push(c.id);
+    else if (p.restrictedOnly && !onPinnedEntry(info.channels, ctx)) out.reopen.push(c.id);
+    else out.ignore.push(c.id);
+  }
+  return out;
+}
+
+// states in which nothing more can be done by the extension: finished for the scheduler and auto-off
+const watchStateFinished = (p) => !!p && !p.allComplete && !p.expired && (p.watchState === "need-link" || p.watchState === "subs-only");
+const waitingToClaim = (p) => !!p && !p.allComplete && !p.expired && p.watchState === "claim-wait";
+
+// ---- no reading (0.6.32) -----------------------------------------------------------------------------------------
+// noReading[slug] = { readingAt (updatedAt of the last reading seen), watchedMs, lastCountAt, phase: null | "paused",
+// retryAt, attempt, budgetMs, attemptStartedAt }: the safety net for an entry that never gets a progress reading
+const noReadingPaused = (rec, now = Date.now()) => !!(rec && rec.phase === "paused" && (rec.retryAt || 0) > now);
 
 // A pinned channel whose matched campaigns are for a game other than the one the
 // channel is streaming right now (seen live, 0.6.17: "@mrwobblestwitch" playing
@@ -411,7 +641,9 @@ const ROUND_RETRY_WATCH_MS = 60 * 60 * 1000;      // a retry only watches this l
 const ROUND_COUNT_GAP_MAX_MS = 5 * 60 * 1000;     // a gap between two scheduler runs longer than this (PC asleep / off) is not watching
 const RETIRED_IDS_MAX = 60;
 
-const entryFinished = (p) => !!(p && (p.allComplete || p.expired));
+const entryFinished = (p) => !!(p && (p.allComplete || p.expired || watchStateFinished(p)));
+// what a new start date may retire: finished, or every watch tier earned - never an unearned one
+const entryRoundable = (p) => entryFinished(p) || waitingToClaim(p);
 
 // What a finished record retires. Campaign ids: every campaign of the record - those that were complete, and the ones
 // that already ended (they cannot be earned any more, and would mark the entry expired again). A campaign that is only
@@ -426,7 +658,7 @@ function roundRetirement(p, claimedMap) {
   const need = new Map();
   for (const n of tierNames) need.set(n, (need.get(n) || 0) + 1);
   for (const [name, n] of need) {
-    if (p.allComplete) names[name] = n;
+    if (p.allComplete || p.watchState) names[name] = n; // earned: they show up in Claimed once claimed
     else if (claimedMap) { const have = Math.min(n, claimedMap.get(name) || 0); if (have > 0) names[name] = have; }
     else namesUnknown = true;
   }
@@ -543,7 +775,7 @@ function buildDiagnostics(d) {
   const iso = (t) => (typeof t === "number" ? new Date(t).toISOString() : null);
   const byId = (d.byId && typeof d.byId === "object") ? d.byId : {};
   const diagById = (d.inventoryDiag && d.inventoryDiag.campaigns) || {};
-  const ctx = { metaById: byId, gameSlugMap: d.gameSlugMap || {}, activeSlugs: new Set() };
+  const ctx = { metaById: byId, gameSlugMap: d.gameSlugMap || {}, activeSlugs: new Set(), watchList: d.watchList || [], progress: d.progress || {} };
   const seen = new Set();
   const campaigns = [];
   for (const g of d.watchList || []) {
@@ -553,8 +785,10 @@ function buildDiagnostics(d) {
       const tiers = diagById[c.id] || [];
       campaigns.push({
         entry: g.slug, id: c.id, status: c.status, startAt: iso(c.startAt), endAt: iso(c.endAt),
-        tiers: tiers.length ? tiers.map((t) => ({ isClaimed: t.claimed, benefits: t.benefits })) : (c.claimFlags ? String(c.claimFlags).split("").map((f) => ({ isClaimed: f === "T" ? true : f === "F" ? false : null, benefits: [] })) : []),
+        tiers: tiers.length ? tiers.map((t) => ({ isClaimed: t.claimed, benefits: t.benefits, requiredMinutes: t.min, requiredSubs: t.subs, currentMinutes: t.cur })) : (c.claimFlags ? String(c.claimFlags).split("").map((f) => ({ isClaimed: f === "T" ? true : f === "F" ? false : null, benefits: [] })) : []),
         benefitCount: typeof c.benefits === "number" ? c.benefits : null,
+        accountConnected: typeof c.linked === "boolean" ? c.linked : "unknown",
+        restrictedChannels: Array.isArray(c.channels) ? c.channels.length : 0,
       });
     }
   }
@@ -574,6 +808,10 @@ function buildDiagnostics(d) {
     // status?) and the fields of drops, in particular those that ask for subscriptions - to decide what can be built on them
     dashboardResponse: f.dashboard || null,
     dropFields: f.dropFields || null,
+    campaignDetails: f.campaignDetails || null, // which `allow` / drop shape DropCampaignDetails really has (0.6.32)
+    allowIsEnabledFalseSeen: iso(f.allowIsEnabledFalseAt),
+    // the last campaign check the extension ran (0.6.32): counts and structure only
+    lastCampaignCheck: d.lastVisit ? { ...d.lastVisit, startedAt: iso(d.lastVisit.startedAt), endedAt: iso(d.lastVisit.endedAt) } : null,
     answers: {
       isClaimedEverTrue: !!f.isClaimedTrueAt,
       isClaimedFirstTrueAt: iso(f.isClaimedTrueAt),

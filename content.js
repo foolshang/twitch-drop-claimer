@@ -693,7 +693,7 @@
   // blockedNames: channels rejected by the background verification check
   // (fake-category / no drop progress) - skipped so we don't immediately
   // re-pick the same bad stream.
-  function pickBestChannel(blockedNames) {
+  function pickBestChannel(blockedNames, preferredNames) {
     const blocked = blockedNames instanceof Set ? blockedNames : new Set(blockedNames || []);
     const links = document.querySelectorAll(
       'a[data-a-target="preview-card-image-link"], article a[data-a-target="preview-card-channel-link"]'
@@ -717,7 +717,9 @@
     const known = usable.filter((c) => c.viewers != null);
     if (known.length === 0) return null;
     known.sort((a, b) => a.viewers - b.viewers);
-    return known[0];
+    // channels of the campaign's allow list first (0.6.32), else any drops channel
+    const preferred = new Set(preferredNames || []);
+    return known.find((c) => preferred.has((c.name || "").toLowerCase())) || known[0];
   }
 
   // =========================================================================
@@ -1219,6 +1221,50 @@
     if (enabled) start();
   }
 
+  // ---- the campaign check (0.6.32): ONLY on the tab background.js opened for it -------------------------------
+  // Opens the box-art rows of the game background.js names, matched by the game id in the image URL (never by name or
+  // by section heading), one row at a time until the answer for one of its campaigns arrives. Clicks nothing else.
+  const rowsOfGame = (gameId) => [...document.querySelectorAll("button[aria-expanded]")].filter((b) => {
+    const img = b.querySelector('img[src*="ttv-boxart/"]');
+    const m = img && (img.getAttribute("src") || "").match(/ttv-boxart\/(\d+)(?!\d)/);
+    return !!m && m[1] === gameId;
+  });
+  let visitIntervalId = null;
+  function watchForVisit() {
+    let misses = 0;
+    let state = null; // { gameId, since, clickedAt, tried }
+    let busy = false;
+    const found = new Set(); // for the diagnostics: rows of the asked games seen / clicked
+    let clicks = 0;
+    const counts = () => ({ rowsFound: found.size, rowsClicked: clicks });
+    visitIntervalId = setInterval(async () => {
+      if (!enabled || busy) return;
+      busy = true;
+      try {
+        const r = await browser.runtime.sendMessage({ type: "visitStep", ...counts() });
+        if (!r || !r.visit) { if (++misses >= 5) clearInterval(visitIntervalId); return; } // not the check's tab
+        if (!r.gameId) return;
+        const now = Date.now();
+        if (!state || state.gameId !== r.gameId) state = { gameId: r.gameId, since: now, clickedAt: 0, tried: new Set() };
+        if (r.matched) return; // the right row is open: the other campaigns' answers are on their way
+        if (state.clickedAt && now - state.clickedAt < 8_000) return;
+        const rows = rowsOfGame(r.gameId);
+        rows.forEach((b) => found.add(b));
+        const next = rows.find((b) => !state.tried.has(b) && b.getAttribute("aria-expanded") === "false");
+        if (next) {
+          state.tried.add(next);
+          state.clickedAt = now;
+          clicks++;
+          // at the click: the check can end on the answer, before the next step. Never awaited, never in the way.
+          try { browser.runtime.sendMessage({ type: "visitCounts", ...counts() }).catch(() => {}); } catch { /* background gone */ }
+          next.click();
+        } else if (now - (state.clickedAt || state.since) >= (rows.length ? 8_000 : 15_000)) {
+          await browser.runtime.sendMessage({ type: "visitGameMissing", gameId: r.gameId, ...counts() });
+        }
+      } catch { /* background gone */ } finally { busy = false; }
+    }, 1_000);
+  }
+
   function start() {
     if (running) return; // avoid stacking duplicate timers when toggled ON/OFF rapidly
     running = true;
@@ -1232,6 +1278,8 @@
 
     // ---- repeating scan in case the observer misses something --------------
     scanIntervalId = setInterval(() => clickClaims("interval"), SCAN_INTERVAL_MS);
+
+    if (/^\/drops\/campaigns/i.test(location.pathname)) watchForVisit();
 
     if (isInventoryPage()) {
       // ---- scroll to the bottom and back to force lazy render ---------------
@@ -1307,7 +1355,7 @@
           return;
         }
 
-        const picked = pickBestChannel(wt.blockedChannels);
+        const picked = pickBestChannel(wt.blockedChannels, wt.preferredChannels);
         if (picked) {
           log("picked channel:", picked.href, "viewers:", picked.viewers);
           clearInterval(directoryIntervalId);
@@ -1519,6 +1567,7 @@
     clearInterval(navIntervalId);
     navIntervalId = null;
     clearInterval(scanIntervalId);
+    clearInterval(visitIntervalId);
     clearInterval(inventoryIntervalId);
     clearInterval(inventoryScanIntervalId);
     clearTimeout(inventoryWaitTimeoutId);

@@ -82,7 +82,7 @@ async function testSummaryHasNoTokenUserIdOrRawList() {
   assert.strictEqual(c.entry, "rust");
   assert.strictEqual(c.status, "ACTIVE");
   assert.ok(c.startAt && c.endAt, "start / end");
-  assert.deepStrictEqual(c.tiers, [{ isClaimed: false, benefits: [BENEFIT] }]);
+  assert.deepStrictEqual(c.tiers, [{ isClaimed: false, benefits: [BENEFIT], requiredMinutes: null, requiredSubs: null, currentMinutes: 4 }]);
   assert.strictEqual(d.earnedDropRewards.claimedPerCampaign[GENERAL.id], 1);
   assert.strictEqual(d.earnedDropRewards.claimedItems, 2);
   assert.strictEqual(d.earnedDropRewards.newestEarnedAt, "2026-12-18T06:00:00.000Z");

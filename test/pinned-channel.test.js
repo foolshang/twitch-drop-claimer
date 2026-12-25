@@ -372,7 +372,9 @@ async function testEntryWithoutACardIsStillWatched() {
   assert.deepStrictEqual(keys, ["channel:teststreamer", "path-of-exile-2"], "sanity: each entry has a watch tab");
   const tabIds = { ...storageData.watchTabs };
 
-  // the inventory only has a card of a campaign restricted to somebody else's channel
+  // the inventory only has a card of a campaign restricted to somebody else's channel, while the game's general
+  // campaign is in progress without a card yet (0.6.32: with no general one known the game entry would own it)
+  storageData.inventoryCampaigns = { at: Date.now(), byId: { g1: { id: "g1", status: "ACTIVE", gameName: "Path of Exile 2", channels: null } } };
   await vm.runInContext("mergeInventoryProgress", ctx)([
     { slug: "path-of-exile-2", label: "PoE2", campaignId: "c9", campaignName: "Someone else's drops", channels: ["othercaster"], claimed: 1, total: 1, timeRemainingMin: 0 },
   ]);

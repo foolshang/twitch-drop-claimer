@@ -406,7 +406,10 @@ async function testNoNewCampaignWaitsAndRetries() { // item 8
 
   // 3 hours really watched (a scheduler run every minute)
   let guard = 0;
-  while (w.round().phase === "searching" && guard++ < 400) await w.at(w.clock.now + MIN);
+  while (w.round().phase === "searching" && guard++ < 400) {
+    await w.page([], []); // the Inventory is being read (only then does the time count)
+    await w.at(w.clock.now + MIN);
+  }
   assert.strictEqual(w.round().phase, "no-new", `after 3 h watched with no new campaign the round pauses (watched ${Math.round(w.round().watchedMs / MIN)} min, ${guard} runs)`);
   assert.ok(guard >= 170 && guard <= 190, `about 180 one-minute runs, not fewer (${guard})`);
   assert.ok(!w.tab(), "it stops watching");
@@ -497,7 +500,7 @@ async function testRenameRemovalRestartPinned() { // item 10
   w = await world();
   await finishedOnThe17th(w);
   await round20th(w);
-  for (let i = 0; i < 30; i++) await w.at(w.clock.now + MIN);
+  for (let i = 0; i < 30; i++) { await w.page([], []); await w.at(w.clock.now + MIN); }
   const kept = { roundState: JSON.parse(JSON.stringify(w.bg.local.roundState)), retiredCampaignIds: JSON.parse(JSON.stringify(w.bg.local.retiredCampaignIds)), campaignProgress: JSON.parse(JSON.stringify(w.bg.local.campaignProgress || {})), gameWaitUntil: { ...w.bg.local.gameWaitUntil }, watchList: [POE, RUST], gameIdMap };
   const watched = kept.roundState[POE.slug].watchedMs;
   assert.ok(watched >= 25 * MIN, `setup: ${Math.round(watched / MIN)} min watched`);
@@ -707,7 +710,7 @@ async function testRetryIsOneHourWatched() {
   await finishedOnThe17th(w);
   await round20th(w);
   assert.strictEqual(w.round().budgetMs, 3 * HOUR, "the first search: 3 hours");
-  const watchUntilPaused = async () => { let n = 0; while (w.round().phase === "searching" && n++ < 400) await w.at(w.clock.now + MIN); return n; };
+  const watchUntilPaused = async () => { let n = 0; while (w.round().phase === "searching" && n++ < 400) { await w.page([], []); await w.at(w.clock.now + MIN); } return n; };
   const first = await watchUntilPaused();
   assert.ok(first >= 170 && first <= 190, `first search paused after ~180 watched minutes (${first})`);
   const pausedAt = w.clock.now;

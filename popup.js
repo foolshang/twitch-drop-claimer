@@ -109,6 +109,9 @@ const $reportBugStatus = document.getElementById("reportBugStatus");
 const $exportDiag = document.getElementById("exportDiag");
 const $exportDiagStatus = document.getElementById("exportDiagStatus");
 const $autoOff = document.getElementById("autooff");
+const $campaignCheck = document.getElementById("campaignCheck");
+// takes effect at once (a running automatic check is closed), no "save" needed
+$campaignCheck.addEventListener("change", () => browser.storage.local.set({ campaignCheckEnabled: $campaignCheck.checked }));
 const $status = document.getElementById("status");
 const $uiLang = document.getElementById("uiLang");
 
@@ -131,10 +134,11 @@ function renderPower(enabled) {
   $infoPanel.hidden = !enabled;
   $offNote.hidden = enabled;
   if (!enabled) {
-    browser.storage.local.get(["completedAllAt", "autoOffEnabled"]).then((cfg) => {
+    browser.storage.local.get(["completedAllAt", "autoOffEnabled", "watchList", "campaignProgress"]).then((cfg) => {
       const justCompleted = cfg.autoOffEnabled && cfg.completedAllAt
         && Date.now() - cfg.completedAllAt < 24 * 60 * 60 * 1000;
-      $offNote.textContent = justCompleted ? t("off_note_completed") : t("off_note");
+      const done = anyFinishedUnclaimed(cfg.watchList, cfg.campaignProgress) ? "off_note_completed_unclaimed" : "off_note_completed";
+      $offNote.textContent = justCompleted ? t(done) : t("off_note");
     });
   }
 }
@@ -450,7 +454,7 @@ async function renderGameStatus() {
   const cfg = await browser.storage.local.get([
     "watchList", "autoWatchEnabled", "watchPhase", "watchTabs",
     "invalidSlugs", "campaignProgress", "priorityMode", "emptyUntil",
-    "openCampaigns", "gameWaitUntil", "claimHealth", "claimNotLinked", "claimLinkReminders", "pinnedLive", "idlePinned", "pinnedNoDrops", "roundState",
+    "openCampaigns", "gameWaitUntil", "claimHealth", "claimNotLinked", "claimLinkReminders", "pinnedLive", "idlePinned", "pinnedNoDrops", "roundState", "noReading", "newCampaigns", "campaignCheckEnabled",
   ]);
   const watchList = cfg.watchList || [];
   const openCampaigns = cfg.openCampaigns || null;
@@ -464,6 +468,8 @@ async function renderGameStatus() {
   const priorityMode = cfg.priorityMode || "list-order";
 
   $allDoneBanner.hidden = cfg.watchPhase !== "all-done";
+  // finished is not the same as claimed: a game account to link / a subscription may still be needed
+  $allDoneBanner.textContent = t(anyFinishedUnclaimed(watchList, campaignProgress) ? "all_done_banner_unclaimed" : "all_done_banner");
   // every recent claim was rejected by Twitch (content.js's verifyClaim): tell
   // the user to claim by hand / check the session instead of leaving them to
   // wonder why nothing is ever claimed
@@ -473,6 +479,13 @@ async function renderGameStatus() {
   try { integrityFlag = (await browser.storage.session.get("integrityFlag")).integrityFlag || null; } catch { /* no session storage */ }
   $integrityWarning.hidden = !integrityFlag;
   if (integrityFlag) $integrityWarning.textContent = t("integrity_warning");
+  // refused again and again without the session being flagged: warn, claims go on
+  let repeat = null;
+  try { repeat = (await browser.storage.session.get("integrityRepeat")).integrityRepeat || null; } catch { /* no session storage */ }
+  if (!integrityFlag && repeat) {
+    $integrityWarning.hidden = false;
+    $integrityWarning.textContent = t("integrity_repeat_warning", { n: repeat });
+  }
   const claimStreak = (cfg.claimHealth && cfg.claimHealth.streak) || 0;
   $claimWarning.hidden = !!integrityFlag || claimStreak < CLAIM_WARN_STREAK;
   if (!$claimWarning.hidden) $claimWarning.textContent = t("claim_fail_warning", { n: claimStreak });
@@ -569,10 +582,32 @@ async function renderGameStatus() {
 
     let badge = null;
     let detail = t("detail_no_progress");
+    let linkUrl = null;
+    const nr = (cfg.noReading || {})[game.slug] || null;
+    const watchState = progress && !progress.allComplete && !progress.expired && progress.watchState;
+    // a new start date has come for this record: the round's own text says so
+    const roundDue = !!(rs && rs.scheduledFor && rs.scheduledFor <= Date.now());
 
     if (isWaiting) {
       badge = badgeEl(t("badge_waiting_until", { date: formatDateTime(waitUntil) }), "warn");
       detail = t("detail_waiting_until", { date: formatDateTime(waitUntil) });
+    } else if (watchState && !roundDue) {
+      // every watch tier earned (0.6.32): nothing more to watch, and never "all claimed"
+      const n = { done: progress.watchedTiers, total: progress.watchTiers };
+      if (watchState === "need-link") {
+        badge = badgeEl(t("badge_need_link"), "warn");
+        detail = progress.linkEnd ? t("detail_watched_link", { ...n, date: formatDateTime(progress.linkEnd) }) : t("detail_watched_link_nodate", n);
+        linkUrl = progress.linkUrl;
+      } else if (watchState === "subs-only") {
+        badge = badgeEl(t("badge_sub_only"), "warn");
+        detail = t("detail_watched_sub", n);
+      } else {
+        badge = badgeEl(t("badge_claim_wait"), "warn");
+        detail = t("detail_watched_wait", n);
+      }
+    } else if (noReadingPaused(nr) && !(progress && (progress.allComplete || progress.expired))) {
+      badge = badgeEl(t("badge_no_reading"), "warn");
+      detail = t("detail_no_reading", { date: formatDateTime(nr.retryAt), h: 1 });
     } else if (noOpenCampaign) {
       badge = badgeEl(t("badge_no_open_drop"), "warn");
       const endTxt = (campaign && campaign.endAt) || (ocEntry && ocEntry.endAt);
@@ -583,7 +618,7 @@ async function renderGameStatus() {
       // a new round that waited 3 hours (actually watched) and found nothing: waiting, not done
       badge = badgeEl(t("badge_no_new_campaign"), "warn");
       detail = t("detail_no_new_campaign", { date: formatDateTime(rs.retryAt), h: 1 }); // a retry watches 1 hour
-    } else if (rs && ((rs.phase === "searching" && !progress) || (rs.scheduledFor && rs.scheduledFor <= Date.now() && progress && (progress.allComplete || progress.expired)))) {
+    } else if (rs && ((rs.phase === "searching" && !progress) || (rs.scheduledFor && rs.scheduledFor <= Date.now() && progress && (progress.allComplete || progress.expired || progress.watchState)))) {
       // the start date came: the finished campaign is no longer the verdict - never "all claimed" nor its old count
       badge = badgeEl(t("badge_new_round"), "warn");
       detail = t("detail_new_round", { h: Math.max(1, Math.round((rs.budgetMs || 3 * 3600000) / 3600000)) }); // 3 h the first time, 1 h on a retry
@@ -668,9 +703,34 @@ async function renderGameStatus() {
       else if (cfg.autoWatchEnabled) badge = badgeEl(t("badge_queued"));
     }
 
-    rows.push(gameRowEl(game, i, isWatching, badge, detail, waitUntil,
+    const row = gameRowEl(game, i, isWatching, badge, detail, waitUntil,
       game.pinnedChannel && progress ? progress.campaignNames : null,
-      !game.pinnedChannel || (isWatching && (pinnedState === "live" || pinnedState === "unknown"))));
+      !game.pinnedChannel || (isWatching && (pinnedState === "live" || pinnedState === "unknown")));
+    // a new campaign of a finished game whose details could not be (or may not be) fetched: offer the check by hand
+    const found = (cfg.newCampaigns || {})[game.slug];
+    if (found && (found.failed || cfg.campaignCheckEnabled === false)) {
+      const badgeNew = badgeEl(t("badge_new_campaign"), "warn");
+      const old = row.querySelector(".badge");
+      if (old) old.replaceWith(badgeNew); else row.appendChild(badgeNew);
+      const note = document.createElement("div");
+      note.className = "hint";
+      note.textContent = t("detail_new_campaign");
+      const check = document.createElement("button");
+      check.type = "button";
+      check.className = "link check-campaign";
+      check.textContent = t("btn_check_campaign");
+      check.addEventListener("click", () => { browser.runtime.sendMessage({ type: "checkCampaigns", slug: game.slug }); });
+      row.append(note, check);
+    }
+    if (linkUrl && /^https:\/\//i.test(linkUrl)) {
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "link";
+      link.textContent = t("link_account");
+      link.addEventListener("click", () => browser.tabs.create({ url: linkUrl }));
+      row.appendChild(link);
+    }
+    rows.push(row);
   });
 
   // Rebuilding the rows closes an open "watch from" calendar and loses a half-typed time - and
@@ -702,7 +762,7 @@ for (const { code, label } of I18N_LANGS) {
 (async () => {
   const cfg = await browser.storage.local.get([
     "enabled", "watchListRaw", "autoWatchEnabled", "tabQuota", "priorityMode",
-    "autoOffEnabled", "uiLang",
+    "autoOffEnabled", "uiLang", "campaignCheckEnabled",
   ]);
 
   LANG = i18nResolveLang(cfg.uiLang, navigator.language);
@@ -718,6 +778,7 @@ for (const { code, label } of I18N_LANGS) {
   $tabQuota.value = cfg.tabQuota || DEFAULT_TAB_QUOTA;
   $priorityMode.value = cfg.priorityMode === "expiry" ? "expiry" : "list-order";
   $autoOff.checked = cfg.autoOffEnabled ?? false;
+  $campaignCheck.checked = cfg.campaignCheckEnabled !== false;
   renderGamesPreview();
   await renderGameStatus();
   // if the background has since resolved canonical Twitch names for the
@@ -762,7 +823,7 @@ async function reconcileGamesTextarea() {
 // the popup can stay open while things change in the background -> keep it live
 browser.storage.onChanged.addListener((changes, area) => {
   if (area === "session") {
-    if (changes.integrityFlag) renderGameStatus();
+    if (changes.integrityFlag || changes.integrityRepeat) renderGameStatus();
     return;
   }
   if (area !== "local") return;
@@ -778,7 +839,7 @@ browser.storage.onChanged.addListener((changes, area) => {
     changes.watchList || changes.watchTabs || changes.autoWatchEnabled ||
     changes.watchPhase || changes.invalidSlugs || changes.campaignProgress ||
     changes.priorityMode || changes.emptyUntil ||
-    changes.openCampaigns || changes.gameWaitUntil || changes.claimHealth || changes.claimNotLinked || changes.claimLinkReminders || changes.pinnedLive || changes.idlePinned || changes.pinnedNoDrops || changes.roundState
+    changes.openCampaigns || changes.gameWaitUntil || changes.claimHealth || changes.claimNotLinked || changes.claimLinkReminders || changes.pinnedLive || changes.idlePinned || changes.pinnedNoDrops || changes.roundState || changes.noReading || changes.newCampaigns || changes.campaignCheckEnabled
   ) {
     renderGameStatus();
   }
@@ -855,6 +916,7 @@ document.getElementById("save").addEventListener("click", async () => {
     tabQuota: quota,
     priorityMode: $priorityMode.value === "expiry" ? "expiry" : "list-order",
     autoOffEnabled: $autoOff.checked,
+    campaignCheckEnabled: $campaignCheck.checked,
   });
   gamesDirty = false;
   await renderGameStatus();

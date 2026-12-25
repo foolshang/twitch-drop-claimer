@@ -67,7 +67,7 @@
  * has no game field at all (just per-reward-group claim status) - not
  * useful for the id->name mapping, so no extractor for it.
  *
- * Besides those, INTEGRITY_EXTRACTORS (below) watch four Drops operations for
+ * Besides those, INTEGRITY_EXTRACTORS (below) watch five Drops operations for
  * Twitch refusing them: seen live (2026-09-30) a session/device Twitch had
  * flagged got `errors: [{message: "failed integrity check"}]` + null data for
  * ViewerDropsDashboard, DropsInventoryRewardGroupStatus and
@@ -239,6 +239,7 @@
   const INTEGRITY_EXTRACTORS = {
     ViewerDropsDashboard: integrityOrOk(true),
     DropsInventoryRewardGroupStatus: integrityOrOk(true),
+    DropCampaignDetails: integrityOrOk(false), // the campaign check's row (0.6.32)
     Inventory: integrityOrOk(false),
     DropsPage_ClaimDropRewards(body) {
       if (claimNotLinked(body)) {
@@ -345,6 +346,9 @@
     }
     return typeof v;
   }
+  const numberOrNull = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const httpsOrNull = (v) => (typeof v === "string" && /^https:\/\//i.test(v) ? v : null);
+
   // what the diagnostics keep of every campaign: its tiers' raw isClaimed (true / false / null = not a boolean) and
   // the benefit (reward) ids of each tier. Public campaign / reward ids only.
   function campaignDiag(list) {
@@ -353,6 +357,9 @@
       if (!c || !c.id) continue;
       out[String(c.id)] = (Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : []).map((d) => ({
         claimed: d && d.self && typeof d.self.isClaimed === "boolean" ? d.self.isClaimed : null,
+        min: numberOrNull(d && d.requiredMinutesWatched),
+        subs: numberOrNull(d && d.requiredSubs),
+        cur: numberOrNull(d && d.self && d.self.currentMinutesWatched),
         benefits: (d && Array.isArray(d.benefitEdges) ? d.benefitEdges : []).map((e) => e && e.benefit && e.benefit.id ? String(e.benefit.id) : null).filter(Boolean),
       }));
     }
@@ -422,17 +429,81 @@
     };
   }
 
+  // every campaign of the All Campaigns list (0.6.32)
+  function campaignListOf(body) {
+    const list = body && body.data && body.data.currentUser && body.data.currentUser.dropCampaigns;
+    if (!Array.isArray(list)) return null;
+    const time = (v) => numberOrNull(v ? Date.parse(v) : NaN);
+    const campaigns = list
+      .filter((c) => c && c.id && c.game && c.game.id)
+      .map((c) => ({ id: String(c.id), gameId: String(c.game.id), gameName: c.game.displayName || c.game.name || null, name: c.name || null, startAt: time(c.startAt), endAt: time(c.endAt), status: c.status || null }));
+    return campaigns.length ? { kind: "campaignList", campaigns } : null;
+  }
+
+  // What one campaign asks for. `details` is null when the response does not have the expected shape, and `channels` is
+  // "unknown" (never "not restricted") unless allow.channels is null or a list of { id, name } as in the Inventory GQL.
+  function campaignDetailsOf(c) {
+    const allow = c.allow;
+    let channels = "unknown";
+    // structure of `allow` for the diagnostics: key names, isEnabled when present, and what was not understood
+    const isObject = !!allow && typeof allow === "object";
+    const allowShape = { keys: isObject ? Object.keys(allow).sort() : null };
+    if (isObject && "isEnabled" in allow) allowShape.isEnabled = typeof allow.isEnabled === "boolean" ? allow.isEnabled : typeof allow.isEnabled;
+    if (!isObject) allowShape.problem = "allow " + (allow === undefined ? "absent" : allow === null ? "null" : typeof allow);
+    else if (!("channels" in allow)) allowShape.problem = "channels absent";
+    else {
+      const list = allow.channels;
+      if (list === null) channels = null;
+      else if (Array.isArray(list) && list.every((x) => x && x.id && typeof x.name === "string" && x.name)) {
+        channels = list.length ? list.map((x) => x.name.toLowerCase()) : null;
+      } else allowShape.problem = "channels " + (Array.isArray(list) ? "list of " + JSON.stringify(Object.keys(list[0] || {}).sort()) : typeof list);
+    }
+    let watch = 0;
+    let subs = 0;
+    let all = 0; // every reward of every tier, repeats included
+    let watchBenefits = 0;
+    const watchNames = [];
+    const watchKeys = new Set();
+    const subKeys = [];
+    let ok = c.timeBasedDrops.length > 0;
+    for (const d of c.timeBasedDrops) {
+      const min = numberOrNull(d && d.requiredMinutesWatched);
+      const sub = numberOrNull(d && d.requiredSubs);
+      const edges = d && Array.isArray(d.benefitEdges) ? d.benefitEdges : [];
+      const benefits = edges.map((e) => e && e.benefit).filter((b) => b && b.id);
+      if (min == null || sub == null || !benefits.length || !(min > 0 || sub > 0)) { ok = false; break; }
+      if (min > 0) watch++; else subs++;
+      for (const b of benefits) {
+        all++;
+        const keys = ["id " + b.id, ...(typeof b.name === "string" && b.name ? ["name " + b.name] : [])];
+        if (min > 0) {
+          watchBenefits++;
+          keys.forEach((k) => watchKeys.add(k));
+          if (typeof b.name === "string" && b.name) watchNames.push(b.name);
+        } else subKeys.push(...keys);
+      }
+    }
+    return {
+      kind: "campaignDetails", id: String(c.id), allowShape,
+      // a subscription tier giving a reward a watch tier gives too: a claimed item's name says nothing about which it was
+      details: ok ? { watch, subs, benefits: all, watchBenefits, watchNames, namesAmbiguous: subKeys.some((k) => watchKeys.has(k)), channels, endAt: numberOrNull(c.endAt ? Date.parse(c.endAt) : NaN) } : null,
+    };
+  }
+
   const CAMPAIGN_EXTRACTORS = {
     ViewerDropsDashboard(body) {
       const shape = dashboardShape(body);
-      return shape ? { kind: "dashboardShape", shape } : null;
+      return [shape && { kind: "dashboardShape", shape }, campaignListOf(body)];
     },
     // the details of one campaign (opened on /drops/campaigns): its drops, with what each one asks for
     DropCampaignDetails(body) {
       const data = body && body.data;
       const c = data && ((data.user && data.user.dropCampaign) || (data.currentUser && data.currentUser.dropCampaign) || data.dropCampaign);
-      if (!c || !Array.isArray(c.timeBasedDrops)) return null;
-      return { kind: "dropShape", shape: dropFieldsOf([c], "DropCampaignDetails") };
+      if (!c || !Array.isArray(c.timeBasedDrops)) {
+        const keys = data && typeof data === "object" ? Object.entries(data).flatMap(([k, v]) => [k, ...(v && typeof v === "object" ? Object.keys(v).map((s) => k + "." + s) : [])]) : [];
+        return data ? { kind: "detailsUnreadable", keys: keys.slice(0, 30) } : null;
+      }
+      return [{ kind: "dropShape", shape: dropFieldsOf([c], "DropCampaignDetails") }, c.id ? campaignDetailsOf(c) : null];
     },
     Inventory(body) {
       const why = inventoryUnreadableWhy(body);
@@ -456,9 +527,9 @@
           const drops = Array.isArray(c.timeBasedDrops) ? c.timeBasedDrops : [];
           const tiersClaimed = drops.filter((d) => d && d.self && d.self.isClaimed === true).length;
           const allClaimed = drops.length > 0 && drops.every((d) => d && d.self && typeof d.self.isClaimed === "boolean") && tiersClaimed === drops.length;
-          // distinct rewards the tiers give (usually one per tier): what earnedDropRewards counts per campaign
-          const benefitIds = new Set();
-          for (const d of drops) for (const e of (d && Array.isArray(d.benefitEdges) ? d.benefitEdges : [])) if (e && e.benefit && e.benefit.id) benefitIds.add(String(e.benefit.id));
+          // every reward of every tier, repeats included (several tiers can give the same one): earnedDropRewards must
+          // show as many claimed items - counting distinct ids read one claimed item as all of them
+          const benefitCount = drops.reduce((n, d) => n + (d && Array.isArray(d.benefitEdges) ? d.benefitEdges : []).filter((e) => e && e.benefit && e.benefit.id).length, 0);
           return {
             id: String(c.id),
             name: c.name || null,
@@ -467,14 +538,25 @@
             endAt: Number.isNaN(endAt) ? null : endAt,
             gameId: c.game && c.game.id ? String(c.game.id) : null,
             gameName: (c.game && (c.game.name || c.game.displayName)) || null,
+            ...(c.game && typeof c.game.slug === "string" && c.game.slug ? { gameSlug: c.game.slug } : {}),
             channels: channels.length ? channels : null,
             tiers: drops.length,
             tiersClaimed,
             allClaimed,
-            benefits: benefitIds.size,
+            benefits: benefitCount,
             // the raw self.isClaimed of every tier, in order (T true, F false, ? missing / not a boolean):
             // a diagnostic for the bug report - we have never seen a true value in a real capture
             claimFlags: drops.map((d) => (d && d.self ? (d.self.isClaimed === true ? "T" : d.self.isClaimed === false ? "F" : "?") : "?")).join(""),
+            // 0.6.32: is the game account connected (null = the response does not say: never taken as "no"), where to
+            // connect it, and what every tier asks for and has - to know when more watching earns nothing
+            linked: c.self && typeof c.self.isAccountConnected === "boolean" ? c.self.isAccountConnected : null,
+            linkUrl: httpsOrNull(c.accountLinkURL),
+            drops: drops.map((d) => ({
+              min: numberOrNull(d && d.requiredMinutesWatched),
+              subs: numberOrNull(d && d.requiredSubs),
+              cur: numberOrNull(d && d.self && d.self.currentMinutesWatched),
+              claimed: d && d.self && typeof d.self.isClaimed === "boolean" ? d.self.isClaimed : null,
+            })),
           };
         });
       return { kind: "inventoryCampaigns", campaigns, emptyWhy, dropFields: dropFieldsOf(list, "Inventory"), earned: earnedSummary(inv), diag: { structure: structureOf(body.data.currentUser.inventory), campaigns: campaignDiag(list) }, shape: inventoryShape(inv, list) };
@@ -524,8 +606,7 @@
       }
       const campaigns = CAMPAIGN_EXTRACTORS[name];
       if (campaigns) {
-        const signal = campaigns(resEntry);
-        if (signal) post({ operationName: name, signal, at: Date.now() });
+        for (const signal of [].concat(campaigns(resEntry))) if (signal) post({ operationName: name, signal, at: Date.now() });
       }
       const extractor = EXTRACTORS[name];
       if (!extractor) return;

@@ -41,7 +41,7 @@ function makeClock(start = 1_000_000_000_000) {
 // events: "after" makes storage.local.set() behave as Firefox 66+ does (Bugzilla 1554088): set() resolves FIRST and the
 // onChanged event is delivered later, when the test calls deliverEvents() (in the order the writes were made). Default
 // (no automatic events): the test fires the listener itself with storageChanged().
-async function makeBackground({ clock, session = {}, local = {}, events = null }) {
+async function makeBackground({ clock, session = {}, local = {}, events = null, setup = null }) {
   const localData = { enabled: false, ...local }; // enabled:false -> boot does no scheduling of its own
   const queued = [];
   const store = (data, area) => ({
@@ -83,6 +83,7 @@ async function makeBackground({ clock, session = {}, local = {}, events = null }
       downloads: { download: () => Promise.resolve(1), search: () => Promise.resolve([]) },
     },
   };
+  if (setup) setup(sandbox.browser); // fakes that must be there before background.js boots
   const ctx = vm.createContext(sandbox);
   vm.runInContext(read("shared.js"), ctx);
   vm.runInContext(read("i18n.js"), ctx);

@@ -448,7 +448,10 @@ async function testTheSessionsApiIsUsedOnlyForTheTag() {
   // static: the code calls exactly these two members of the sessions API, and no history/restore API
   const code = read("background.js").replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
   const members = [...new Set([...code.matchAll(/browser\.sessions\.(\w+)/g)].map((m) => m[1]))].sort();
-  assert.deepStrictEqual(members, ["getWindowValue", "setWindowValue"], "no getRecentlyClosed, no restore, nothing else: " + members.join(","));
+  assert.deepStrictEqual(members, ["getTabValue", "getWindowValue", "setTabValue", "setWindowValue"], "no getRecentlyClosed, no restore, nothing else: " + members.join(","));
+  // 0.6.32: the tab values are one tag on the campaign-check tab the extension itself opened
+  assert.ok([...code.matchAll(/sessions\.[sg]etTabValue\([^,]+, (\w+)/g)].every((m) => m[1] === "VISIT_TAG"), "tab values: only the visit tag");
+  assert.strictEqual([...code.matchAll(/sessions\.setTabValue/g)].length, 1, "written in one place (startVisit)");
   for (const f of ["background.js", "content.js", "popup.js", "inject.js", "gql-bridge.js", "shared.js"]) {
     const src = read(f).replace(/\/\/.*$/gm, "");
     assert.ok(!/browser\.history|browser\.browsingData|getRecentlyClosed|sessions\.restore/.test(src), `${f}: no history / recently-closed / restore API`);

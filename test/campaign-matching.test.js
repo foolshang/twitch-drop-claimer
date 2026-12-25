@@ -212,11 +212,12 @@ async function testFinishingOneDoesNotStopTheOther() {
 }
 
 async function testNoCardYetIsUnknownAndStillWatched() {
-  // only restricted cards of OTHER channels in the inventory: Rust has no general card yet, @newguy has none either
+  // only restricted cards of OTHER channels in the inventory: Rust has no general card yet (the GQL already lists its
+  // general campaign - 0.6.32: with none known the game entry would own the restricted ones), @newguy has none either
   const watchList = [RUST, pinnedEntry("newguy")];
   const cards = parseCards({ cards: [realCard({ campaign: TAC, percent: 50 }), realCard({ campaign: BOONIE, percent: 20 })], watchList });
   const w = await world({ watchList });
-  await w.gql([gqlCampaign(TAC), gqlCampaign(BOONIE)]);
+  await w.gql([gqlCampaign(TAC), gqlCampaign(BOONIE), gqlCampaign(GENERAL)]);
   await w.scan(cards);
   assert.strictEqual(w.progress("rust"), undefined, "Rust: no general card yet -> no reading (the restricted cards are not lent to it)");
   assert.strictEqual(w.progress("channel:newguy"), undefined, "@newguy: no campaign names it -> no reading");
@@ -344,8 +345,10 @@ function testOwnershipRules() {
   const meta = (o) => ({ id: "x", status: "ACTIVE", gameId: RUST_ID, gameName: "Rust", channels: null, ...o });
 
   assert.ok(owns(rust, card({})), "general card -> game entry");
-  assert.ok(!owns(rust, card({ channels: ["a"] })), "restricted card (own links) -> not the game entry");
-  assert.ok(!owns(rust, card({ channels: [] }), { metaById: { x: meta({ channels: ["a"] }) } }), "the GQL record wins: restricted there although the card shows no links");
+  const general = { g: meta({ id: "g" }) }; // a campaign open to every channel is in progress
+  assert.ok(!owns(rust, card({ channels: ["a"] }), { metaById: general }), "restricted card (own links) with a general one known -> not the game entry");
+  assert.ok(!owns(rust, card({ channels: [] }), { metaById: { ...general, x: meta({ channels: ["a"] }) } }), "the GQL record wins: restricted there although the card shows no links");
+  assert.ok(owns(rust, card({ channels: ["a"] })), "0.6.32: restricted and no general one known -> the game entry's");
   assert.ok(owns(rust, card({ channels: ["a"] }), { metaById: { x: meta({ channels: null }) } }), "and general there although the card showed a link");
   assert.ok(!owns(rust, { slug: null, campaignId: null, channels: [] }), "a card whose game is unknown is lent to nobody");
 
@@ -454,7 +457,7 @@ async function testInventoryExtractorReadsCampaignsAndAllowLists() {
   const camp = signals.find((s) => s.kind === "inventoryCampaigns");
   assert.ok(camp, "the Inventory response yields an inventoryCampaigns signal");
   assert.deepStrictEqual(camp.campaigns.map((c) => c.id), [TAC.id, GENERAL.id, "e1"]);
-  assert.deepStrictEqual(camp.campaigns[0], { id: TAC.id, name: TAC.name, status: "ACTIVE", startAt: Date.parse("2026-09-25T00:00:00Z"), endAt: Date.parse("2026-10-04T23:58:59.999Z"), gameId: RUST_ID, gameName: "Rust", channels: ["itsryanhiga", "welyn"], tiers: 1, tiersClaimed: 0, allClaimed: false, benefits: 0, claimFlags: "F" });
+  assert.deepStrictEqual(camp.campaigns[0], { id: TAC.id, name: TAC.name, status: "ACTIVE", startAt: Date.parse("2026-09-25T00:00:00Z"), endAt: Date.parse("2026-10-04T23:58:59.999Z"), gameId: RUST_ID, gameName: "Rust", channels: ["itsryanhiga", "welyn"], tiers: 1, tiersClaimed: 0, allClaimed: false, benefits: 0, claimFlags: "F", linked: true, linkUrl: null, drops: [{ min: 60, subs: null, cur: 4, claimed: false }] });
   assert.strictEqual(camp.campaigns[1].channels, null, "allow.channels null -> not restricted");
   assert.strictEqual(camp.campaigns[2].channels, null, "an empty list is not restricted either");
   assert.strictEqual(camp.campaigns[2].status, "EXPIRED");

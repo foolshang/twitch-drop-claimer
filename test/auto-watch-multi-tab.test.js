@@ -198,7 +198,9 @@ async function testAllDoneClosesEverything() {
 
   assert.strictEqual(Object.keys(storageData.watchTabs).length, 0, "all watch tabs should be closed once every game is done");
   // the separate inventory-upkeep tab is untouched by auto-watch completion - only watch tabs close
-  assert.strictEqual(tabsById.size, 1, "only the unrelated inventory tab should remain open");
+  // (0.6.32: the daily look for new campaigns may have its own short-lived background tab)
+  const others = [...tabsById.values()].filter((t) => !/\/drops\/campaigns#tdc-visit$/.test(t.url || ""));
+  assert.strictEqual(others.length, 1, "only the unrelated inventory tab should remain open");
   assert.strictEqual(storageData.watchPhase, "all-done", "watchPhase must report all-done");
 
   console.log("  OK  all-done: every game finishing closes every tab and sets watchPhase=all-done");
